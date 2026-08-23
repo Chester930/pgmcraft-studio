@@ -1,6 +1,10 @@
 """
 SDD Pass 196 — `_prune_ghost_downbeats` 不該剔除受保護的錨定 downbeat
 
+Pass197 更新：全域相位仲裁會在 ghost-pruning 之前，從兩個互相衝突的
+受保護候選中選出一個；本檔案保留的是 Pass196 對 ghost-pruner 本身的
+單元契約，不再要求完整 MeasureMap pipeline 同時保留兩個衝突候選。
+
 背景：
 Pass 195 追查發現 Pass 194 遺留的 9 個不規則小節，根因不在
 `_ensure_44_phase_continuity`，而是 Pass 170 就存在的 `_prune_ghost_
@@ -25,7 +29,7 @@ from pgm_craft.workflow.audio_nodes import MeasureMapNode
 
 class TestSDDPass196GhostDownbeatPruningRespectsProtection:
 
-    def test_two_close_protected_downbeats_both_kept(self):
+    def test_pruner_keeps_two_close_protected_downbeats(self):
         """兩個間距只有 2 拍（低於 ghost 門檻）的 downbeat，各自落在獨立的
         保護區段內，都應該保留，不被 ghost-pruning 剔除任何一個。"""
         node = MeasureMapNode()
@@ -44,13 +48,12 @@ class TestSDDPass196GhostDownbeatPruningRespectsProtection:
             (times[14], times[16]),
         ]
 
-        mm, status, warnings = node.build_measure_map(
-            beats, {"status": "PASS", "warnings": []}, {}, protected_ranges=protected_ranges
-        )
+        beat_rows = [{"time": float(time), "beat": int(label)} for time, label in beats]
+        downbeat_indexes = [index for index, row in enumerate(beat_rows) if row["beat"] == 1]
+        pruned = node._prune_ghost_downbeats(beat_rows, downbeat_indexes, protected_ranges)
 
-        downbeat_starts = [m["start_time"] for m in mm]
-        assert times[12] in downbeat_starts, "第一個受保護 downbeat 不應被剔除"
-        assert times[14] in downbeat_starts, "第二個受保護 downbeat 不應被剔除"
+        assert 12 in pruned, "第一個受保護 downbeat 不應被 ghost-pruner 剔除"
+        assert 14 in pruned, "第二個受保護 downbeat 不應被 ghost-pruner 剔除"
 
     def test_no_protected_ranges_ghost_pruning_unchanged(self):
         """沒有保護區段時，ghost-pruning 行為維持 Pass 170 原本設計（向後相容）。"""

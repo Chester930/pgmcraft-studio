@@ -596,7 +596,10 @@ class MeasureMapNode(BaseNode):
         "refined_beats", "downbeat_refinement", "output_dir", "project_dir",
         "beat_phase_protected_ranges",
     ]
-    output_keys = ["measure_map", "measure_map_status", "measure_map_warnings", "measure_map_json"]
+    output_keys = [
+        "measure_map", "measure_map_status", "measure_map_warnings",
+        "measure_map_json", "measure_map_phase_arbitration",
+    ]
 
     FALLBACK_MEASURE_LENGTH = 4
     # Pass 188：交界處相位跳躍會讓 anchor 前一個小節 beat_count 偏小；
@@ -607,6 +610,11 @@ class MeasureMapNode(BaseNode):
 
     def __init__(self):
         super().__init__("MeasureMapNode")
+        self.last_phase_arbitration_report = {
+            "status": "NOOP",
+            "conflict_count": 0,
+            "decisions": [],
+        }
 
     def execute(self, blackboard: Blackboard) -> NodeStatus:
         beat_validation = blackboard.get_val("beat_validation", {})
@@ -624,13 +632,19 @@ class MeasureMapNode(BaseNode):
         blackboard.set_val("measure_map", measure_map)
         blackboard.set_val("measure_map_status", status)
         blackboard.set_val("measure_map_warnings", warnings)
+        blackboard.set_val("measure_map_phase_arbitration", self.last_phase_arbitration_report)
 
         project_dir = blackboard.get_val("project_dir")
         output_dir = os.path.join(project_dir, "reports") if project_dir else blackboard.get_val("output_dir", "outputs")
         os.makedirs(output_dir, exist_ok=True)
         json_path = os.path.join(output_dir, "measure_map.json")
         with open(json_path, "w", encoding="utf-8") as f:
-            json.dump({"measure_map": measure_map, "status": status, "warnings": warnings}, f, ensure_ascii=False, indent=2)
+            json.dump({
+                "measure_map": measure_map,
+                "status": status,
+                "warnings": warnings,
+                "phase_arbitration": self.last_phase_arbitration_report,
+            }, f, ensure_ascii=False, indent=2)
 
         blackboard.set_val("measure_map_json", json_path)
 
@@ -657,7 +671,18 @@ class MeasureMapNode(BaseNode):
         warnings = []
         beat_rows = self._normalize_beats(beats)
         if not beat_rows:
+            self.last_phase_arbitration_report = {
+                "status": "NOOP",
+                "conflict_count": 0,
+                "decisions": [],
+            }
             return [], "FAIL", ["沒有可用 beat，無法建立 measure map。"]
+
+        # Pass 197 階段 A：先仲裁小於 4 拍的相鄰 downbeat 衝突，
+        # 再交給既有的局部相位補全與 ghost-pruning。
+        self.last_phase_arbitration_report = self._arbitrate_global_phase(
+            beat_rows, protected_ranges
+        )
 
         # Pass 193/194：全曲 4/4 拍連貫重排，消除碎拍與亂切點；
         # Pass 194 修正：尊重 beat_phase_protected_ranges，不再無視錨定證據整曲重推。
@@ -687,6 +712,102 @@ class MeasureMapNode(BaseNode):
             warnings.extend(downbeat_refinement["warnings"])
 
         return measure_map, status, warnings
+
+    def _arbitrate_global_phase(self, beat_rows, protected_ranges=None):
+        """仲裁相鄰、間距小於 4 拍的 downbeat 候選（Pass 197 階段 A）。
+
+        受保護區段代表較高信心的證據。當兩個候選同樣受保護時，使用前後
+        最多 10 小節內、與 4 拍相位對齊的其他 downbeat 數量作為一致性分數。
+        落敗候選會被改標成贏家小節內的非 1 拍；不處理沒有衝突的區段，也
+        不做沒有前後高信心錨點的空隙插值。
+        """
+        report = {"status": "NOOP", "conflict_count": 0, "decisions": []}
+        if not beat_rows:
+            return report
+
+        protected_ranges = protected_ranges or []
+
+        def _is_protected(index):
+            time = float(beat_rows[index]["time"])
+            return any(start <= time <= end for start, end in protected_ranges)
+
+        def _phase_evidence(candidate, candidates):
+            aligned_count = 0
+            phase_score = 0.0
+            for other in candidates:
+                if other == candidate:
+                    continue
+                distance = abs(other - candidate)
+                if distance == 0 or distance > 40:
+                    continue
+                if distance % self.FALLBACK_MEASURE_LENGTH == 0:
+                    aligned_count += 1
+                    phase_score += 2.0 if _is_protected(other) else 1.0
+            return {
+                "protected": _is_protected(candidate),
+                "phase_score": phase_score,
+                "aligned_count": aligned_count,
+            }
+
+        while True:
+            downbeat_indexes = [
+                index for index, row in enumerate(beat_rows) if row.get("beat") == 1
+            ]
+            conflict = None
+            for left, right in zip(downbeat_indexes, downbeat_indexes[1:]):
+                if right - left < self.FALLBACK_MEASURE_LENGTH:
+                    if _is_protected(left) or _is_protected(right):
+                        conflict = (left, right, downbeat_indexes)
+                        break
+            if conflict is None:
+                break
+
+            left, right, candidates = conflict
+            left_evidence = _phase_evidence(left, candidates)
+            right_evidence = _phase_evidence(right, candidates)
+            left_rank = (
+                int(left_evidence["protected"]),
+                left_evidence["phase_score"],
+                left_evidence["aligned_count"],
+                -left,
+            )
+            right_rank = (
+                int(right_evidence["protected"]),
+                right_evidence["phase_score"],
+                right_evidence["aligned_count"],
+                -right,
+            )
+            if left_rank >= right_rank:
+                winner, loser = left, right
+                winner_evidence, loser_evidence = left_evidence, right_evidence
+            else:
+                winner, loser = right, left
+                winner_evidence, loser_evidence = right_evidence, left_evidence
+
+            relative_position = (loser - winner) % self.FALLBACK_MEASURE_LENGTH
+            beat_rows[loser]["beat"] = relative_position + 1
+            report["decisions"].append({
+                "winner_time": float(beat_rows[winner]["time"]),
+                "loser_time": float(beat_rows[loser]["time"]),
+                "winner_index": winner,
+                "loser_index": loser,
+                "winner_protected": winner_evidence["protected"],
+                "loser_protected": loser_evidence["protected"],
+                "winner_phase_score": winner_evidence["phase_score"],
+                "loser_phase_score": loser_evidence["phase_score"],
+                "winner_aligned_count": winner_evidence["aligned_count"],
+                "loser_aligned_count": loser_evidence["aligned_count"],
+                "reason": (
+                    "protected_evidence_priority"
+                    if winner_evidence["protected"] != loser_evidence["protected"]
+                    else "global_4beat_phase_alignment"
+                ),
+            })
+
+        report["conflict_count"] = len(report["decisions"])
+        if report["decisions"]:
+            report["status"] = "APPLIED"
+        return report
 
     def _ensure_44_phase_continuity(self, beat_rows, protected_ranges=None):
         """
@@ -1667,7 +1788,6 @@ class VoiceSplitMIDIExportNode(BaseNode):
 
         blackboard.set_val("voice_split_midis", split_midis)
         return NodeStatus.SUCCESS
-
 
 
 

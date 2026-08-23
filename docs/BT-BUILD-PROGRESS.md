@@ -1,11 +1,37 @@
 # BT 建構進度同步紀錄
 
-**最後更新：** 2026-07-29
+**最後更新：** 2026-08-23
 
 本文件是 PGMCraft Studio 全自動音訊工作流 BT 的**實作進度活文件**。
 每次討論與實作完成後同步更新，避免重複討論或重建相同決策。
 
 ---
+
+## 目前同步摘要（2026-08-23）
+
+這一節是目前進度的快速判讀入口；歷史 Pass 紀錄仍保留在下方。
+
+| 項目 | 目前狀態 | 可核對的證據／限制 |
+|---|---|---|
+| 最近工作點 | **Pass 249 已完成程式與離線校準分析，維持 opt-in** | [`madmom_hybrid.py`](../pgm_craft/workflow/madmom_hybrid.py)、[`PASS-249 任務書`](./PASS-249-MADMOM-HYBRID-LOCAL-TEMPO-BEAT-REFINE-TASK.md) |
+| Pass 249 校準 | **未找到優於 Pass248 的參數**，`CALIBRATION_STATUS=NO_IMPROVEMENT_FOUND` | 12 組參數掃描；baseline 約 167.87ms。保存的 Pass245 onset 只有 kick，缺少獨立 snare/bass，因此不能宣稱完成三路校準。 |
+| Pass 249 測試 | **6 passed** | [`tests/test_sdd_pass249.py`](../tests/test_sdd_pass249.py)。本次同步沒有宣稱全套測試已重跑。 |
+| 完整回歸 | **未完成** | `python -m pytest -q` 執行超過兩分鐘沒有產生測試結果，已中止；不是「全套通過」。 |
+| Pass 197 全域相位模型 | **階段 A 已實作；階段 B 尚未實作** | [`PASS-197 任務書`](./PASS-197-GLOBAL-PHASE-RECONCILIATION-STRICT-44-TASK.md)；階段 A 仲裁近距離衝突並輸出理由，空隙插值與全曲真實資料回歸仍待完成。 |
+| 版本控制 | **工作樹未整理／未提交** | Pass249 新檔案仍是 untracked；另有 app port 與 scratch 修改，需與 Pass249 分開確認，避免混入同一提交。 |
+
+**目前接續點：** Pass249 維持實驗性、非預設路徑；Pass197 階段 A 已完成，下一步是用真實音訊驗證仲裁決策，再決定是否進入階段 B 空隙插值。
+
+### Pass 249：局部節奏拍點精修掃描未改善，維持 opt-in（2026-08-20）
+
+新增 `_estimate_local_tempo_beats()`：第 2/3/4 拍優先使用既有 onset
+候選的中位數，無訊號時才使用有界局部斜率；降拍結構性不變。以保存的
+Pass245 真實捕捉與 Pass237 黃金 measure map 掃描 12 組參數後，沒有組合
+優於 Pass248 baseline（約 167.87ms）；而且捕捉檔只有 kick，缺少獨立
+snare/bass，不能冒充完成三路校準。結果詳見
+`docs/PASS-249-MADMOM-HYBRID-LOCAL-TEMPO-BEAT-REFINE-TASK.md` 與
+`scratch/pass249_offline_calibration.json`。因此不硬選參數宣稱成功，
+`madmom_hybrid` 維持 opt-in，校準狀態記為 `NO_IMPROVEMENT_FOUND`。
 
 ## 一、整體 BT 架構（決策已定與實作現況）
 
@@ -1223,5 +1249,4 @@ import_guide ➔ {project_dir}/pgm_project_package/IMPORT_GUIDE.md (DAW 匯入�
 - 任務書：
   `docs/PASS-197-GLOBAL-PHASE-RECONCILIATION-STRICT-44-TASK.md`（含
   77.803s/78.542s 的完整量化分析、設計細節、安全機制、待確認事項）。
-- 狀態：使用者要求先寫任務書、確認細節後再動工，尚未實作。
-
+- 狀態：階段 A 已實作；階段 B 空隙插值尚未實作，待真實音訊驗證後再決定。

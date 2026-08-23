@@ -1,0 +1,43 @@
+{
+  "pass": 249,
+  "status": "NO_IMPROVEMENT_FOUND",
+  "baseline_combined_mean_abs_ms": 167.868833,
+  "search": {
+    "cluster_tolerance_ratio": [0.15, 0.2, 0.25, 0.3],
+    "max_ramp_ratio": [0.1, 0.15, 0.2],
+    "combination_count": 12
+  },
+  "results_summary": {
+    "intro_target_mean_abs_ms_range": [168.269167, 176.171944],
+    "chorus1_target_mean_abs_ms_range": [224.957576, 229.934848],
+    "best_combined_candidate": {
+      "cluster_tolerance_ratio": 0.15,
+      "max_ramp_ratio": 0.1,
+      "intro_target_mean_abs_ms": 168.269167,
+      "chorus1_target_mean_abs_ms": 224.957576
+    }
+  },
+  "combination_results": [
+    {"cluster_tolerance_ratio": 0.15, "max_ramp_ratio": 0.10, "intro_ms": 168.269167, "chorus1_ms": 224.957576, "signal_cluster_count": 257, "tempo_ramp_count": 89},
+    {"cluster_tolerance_ratio": 0.15, "max_ramp_ratio": 0.15, "intro_ms": 168.269167, "chorus1_ms": 224.957576, "signal_cluster_count": 257, "tempo_ramp_count": 89},
+    {"cluster_tolerance_ratio": 0.15, "max_ramp_ratio": 0.20, "intro_ms": 168.269167, "chorus1_ms": 224.957576, "signal_cluster_count": 257, "tempo_ramp_count": 89},
+    {"cluster_tolerance_ratio": 0.20, "max_ramp_ratio": 0.10, "intro_ms": 170.280278, "chorus1_ms": 229.934848, "signal_cluster_count": 267, "tempo_ramp_count": 79},
+    {"cluster_tolerance_ratio": 0.20, "max_ramp_ratio": 0.15, "intro_ms": 170.280278, "chorus1_ms": 229.934848, "signal_cluster_count": 267, "tempo_ramp_count": 79},
+    {"cluster_tolerance_ratio": 0.20, "max_ramp_ratio": 0.20, "intro_ms": 170.280278, "chorus1_ms": 229.934848, "signal_cluster_count": 267, "tempo_ramp_count": 79},
+    {"cluster_tolerance_ratio": 0.25, "max_ramp_ratio": 0.10, "intro_ms": 176.171944, "chorus1_ms": 229.934848, "signal_cluster_count": 273, "tempo_ramp_count": 73},
+    {"cluster_tolerance_ratio": 0.25, "max_ramp_ratio": 0.15, "intro_ms": 176.171944, "chorus1_ms": 229.934848, "signal_cluster_count": 273, "tempo_ramp_count": 73},
+    {"cluster_tolerance_ratio": 0.25, "max_ramp_ratio": 0.20, "intro_ms": 176.171944, "chorus1_ms": 229.934848, "signal_cluster_count": 273, "tempo_ramp_count": 73},
+    {"cluster_tolerance_ratio": 0.30, "max_ramp_ratio": 0.10, "intro_ms": 176.171944, "chorus1_ms": 229.934848, "signal_cluster_count": 277, "tempo_ramp_count": 70},
+    {"cluster_tolerance_ratio": 0.30, "max_ramp_ratio": 0.15, "intro_ms": 176.171944, "chorus1_ms": 229.934848, "signal_cluster_count": 277, "tempo_ramp_count": 70},
+    {"cluster_tolerance_ratio": 0.30, "max_ramp_ratio": 0.20, "intro_ms": 176.171944, "chorus1_ms": 229.934848, "signal_cluster_count": 277, "tempo_ramp_count": 70}
+  ],
+  "data_limitations": [
+    "Pass245 capture contains kick only among the requested kick/snare/bass channels.",
+    "No production parameter pair was adopted because no pair beat Pass248 baseline."
+  ],
+  "source_files": [
+    "scratch/pass245_full_song_onsets.json",
+    "scratch/pass236_offline_calibration.json",
+    "outputs/pass237_madmom_hybrid_production_verify/.../reports/measure_map.json"
+  ]
+}
