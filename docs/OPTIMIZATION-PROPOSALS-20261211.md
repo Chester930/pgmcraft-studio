@@ -117,3 +117,49 @@
 3. 1.4 轉調偵測接線（演算法已在本分支）。
 4. 1.3 第二和弦模型。
 5. 2.x 依評估結果決定。
+
+---
+
+## 5. 全專案檢查（第二輪，2026-12-11）
+
+範圍從樂團譜相關擴大到整個專案，重點是「看起來有輸出、實際沒有分析」與可靠性。數字以本分支 `7c3e144` 之後的程式為準。
+
+### 5.1 名不符實的實作（優先度最高：會誤導使用者與下游決策）
+
+| 位置 | 現況 | 影響 | 建議 |
+|---|---|---|---|
+| `separator.py::probe_clap_semantic_similarity` | 名稱是 CLAP，實際是 `energy*0.15 + (1-spectral_flatness)*0.3`；傳入的 `prompts` 完全未使用 | `CLAPSemanticProbeConditionNode` 以此分數（門檻 0.35）決定 **Tier-3 分軌是否執行**，流程分支建立在無語意的公式上 | 短期：改名為 `spectral_presence_heuristic` 並在報告標示「非 CLAP」；中期：接真正的 LAION-CLAP（音訊-文字 embedding 相似度），以 1.2 的真值驗證門檻 |
+| `HybridPitchNode`（`audio_nodes.py`） | 輸出檔名 `vocal_lead_quantized.mid`，內容永遠是一個固定 A4（MIDI 69）、480 ticks；註解說依賴 CREPE pitch contour，實際未讀取 | 使用者匯入 DAW 會拿到假的主旋律 | 讀 `pitch_contour_json`（CREPE 已產出）做音高量化到拍格；未完成前從預設樹移除或輸出 `status: NOT_IMPLEMENTED` |
+| `SectionStructureNode` 固定比例 | 本分支已改（見 1.1） | — | — |
+
+> 依 `AGENTS.md`：「未完成真實整合與測試前，應視為 roadmap 或 experimental」。以上兩項目前在預設樹（`builder.py`）中執行，與這條原則衝突。
+
+### 5.2 錯誤被吞掉、輸出看似正常
+
+- `except Exception` 在 6 個主要檔案共 116 處（beat_tracking_bt 28、separator 24、stem_separation_bt 20、audio_nodes 17、audio_quality_bt 16、export_bt 11）。許多分支在失敗後仍回傳 `SUCCESS` 並填入預設值，例如 `InstrumentPresenceNode` 舊路徑失敗時輸出「每小節鼓、貝斯、人聲全部在場」。
+- **建議：** 統一一個 blackboard 欄位（例如 `node_degradations: [{"node", "reason", "fallback"}]`），所有 fallback 都寫入；`Module3OutputSummaryNode`／報告與 GUI 顯示「本次有哪些結果是降級值」。目前只有 7 處用到 `ai_model_status` 類欄位，覆蓋不足。
+
+### 5.3 重複解碼音訊、快取機制未被使用
+
+- `librosa.load(` 在 `pgm_craft/` 共 38 處；同一首歌在不同節點以不同取樣率反覆解碼。
+- `Blackboard.get_cached_artifact` / `set_cached_artifact`（依音檔 hash 的 JSON 快取）已實作，但**全專案沒有任何呼叫**。
+- **建議：** 加一個 `load_audio(path, sr, mono)` 共用函式（記憶體 LRU，以 path+mtime+sr 為鍵），節點改呼叫它；重型模型輸出（beat、chord、stem 分析、PANNs 分數）改用 `set_cached_artifact` 依 hash 快取，重跑同一首只算一次。樂團譜任務中，快取讓 15 首重產從數十分鐘降到只跑改過的步驟。
+
+### 5.4 測試與相依套件
+
+- **已修（本分支）：** `pyproject.toml` 加 `[tool.pytest.ini_options] testpaths = ["tests"]`。之前在專案根目錄跑 `pytest` 會收集到 `scratch/` 的診斷腳本，其中 `test_pass192_logic.py` 在匯入時 `exit(1)`，整個測試中斷；現在根目錄收集 898 項，與 `tests/` 一致。
+- `tests/test_sdd_pass15.py::test_demucs_separate_uses_cache_on_hit` 在沒有安裝 demucs 的環境必定失敗，但 `requirements.txt` 沒列 demucs / torch。**建議：** 該測試改 `pytest.importorskip("demucs")`，或把 demucs 列入 `requirements-optional.txt` 並在 CI 安裝。
+- `requirements.txt` 沒有版本範圍（numpy、librosa 等），而 madmom、BeatNet 對 numpy 版本敏感（`MODEL-COMBINATION-EVALUATION.md` 已記錄）。**建議：** 至少鎖主版本，或提供 `requirements-lock.txt`。
+
+### 5.5 維護性
+
+- 單檔過大：`module3_barstart_v2_bt.py` 3530 行、`beat_tracking_bt.py` 3393 行、`audio_nodes.py` 1925 行、`app.py` 1649 行。Pass 文件累積到 249，邏輯多以「再加一個修補節點」疊加。
+- **建議：** 不做大重構；之後每個 Pass 若動到這些檔案，順手把被改到的節點搬到依功能分的小模組（例如 `workflow/sections/`、`workflow/harmony/`），並保留原 import 路徑相容。純演算法比照 `band_chart.py` 抽成無 BT 依賴的函式，測試成本最低。
+
+### 5.6 建議順序（含第 4 節）
+
+1. 5.1 名不符實的兩項（標示或移出預設樹，成本低、避免誤導）。
+2. 1.2 真值集（之後所有改動的判斷依據）。
+3. 5.2 降級紀錄欄位（讓使用者知道哪些結果不可靠）。
+4. 5.3 音訊載入共用與快取（效能）。
+5. 1.3 第二和弦模型、2.x 各項。
