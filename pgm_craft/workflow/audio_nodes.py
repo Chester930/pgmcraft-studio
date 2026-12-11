@@ -15,6 +15,7 @@ from pgm_craft.workflow.downloaders import URLDownloaderDispatcher
 from pgm_craft.separator import CascadedStemSeparator
 from pgm_craft.analyzer import MusicAnalyzer
 from pgm_craft.synthesizer import PGMSynthesizer
+from pgm_craft.audio_io import load_audio as _load_audio
 
 
 class VideoURLDownloadNode(BaseNode):
@@ -76,9 +77,9 @@ class AudioLoadNode(BaseNode):
         
         try:
             # 優先採用 soxr_hq 母帶級高精度重採樣
-            y, sr = librosa.load(audio_path, sr=22050, mono=True, res_type="soxr_hq")
+            y, sr = _load_audio(audio_path, sr=22050, mono=True, res_type="soxr_hq")
         except Exception:
-            y, sr = librosa.load(audio_path, sr=22050, mono=True)
+            y, sr = _load_audio(audio_path, sr=22050, mono=True)
 
         blackboard.set_val("y", y)
         blackboard.set_val("sr", sr)
@@ -1419,7 +1420,7 @@ class SectionStructureNode(BaseNode):
                     return out
         y, sr = blackboard.get_val("y"), blackboard.get_val("sr", 22050)
         if y is None and audio_path and os.path.exists(str(audio_path)):
-            y, sr = librosa.load(str(audio_path), sr=22050, mono=True)
+            y, sr = _load_audio(str(audio_path), sr=22050, mono=True)
         if y is None:
             return []
         segs = st.name_segments(st.laplacian_segments(np.asarray(y, dtype=float), int(sr), edges, k=6, min_bars=4))
@@ -1456,7 +1457,7 @@ class CREPEPitchNode(BaseNode):
         ai_status = blackboard.get_val("ai_model_status", {})
         try:
             import crepe  # pyright: ignore[reportMissingImports]
-            y, sr = librosa.load(vocal_input, sr=16000, mono=True)
+            y, sr = _load_audio(vocal_input, sr=16000, mono=True)
             # 低通濾波切除 >3.5kHz 極高頻打擊與噴麥雜聲
             y_clean = self._apply_vocal_lowpass(y, sr)
             time_stamps, frequency, confidence, _ = crepe.predict(y_clean, sr, viterbi=True)
@@ -1497,7 +1498,7 @@ class CREPEPitchNode(BaseNode):
             y = blackboard.get_val("y")
             sr = blackboard.get_val("sr", 22050)
             if y is None:
-                y, sr = librosa.load(audio_path, sr=sr, mono=True)
+                y, sr = _load_audio(audio_path, sr=sr, mono=True)
             elif y.ndim > 1:
                 y = y.mean(axis=0) if y.shape[0] <= 2 else y.mean(axis=1)
             f0, voiced_flag, _ = librosa.pyin(y, fmin=float(librosa.note_to_hz('C2')), fmax=float(librosa.note_to_hz('C7')), sr=sr)
@@ -1585,7 +1586,7 @@ class PodcastSpeechNode(BaseNode):
             y = blackboard.get_val("y")
             sr = blackboard.get_val("sr", 22050)
             if y is None:
-                y, sr = librosa.load(audio_path, sr=sr, mono=True)
+                y, sr = _load_audio(audio_path, sr=sr, mono=True)
             duration = float(len(y) / sr) if len(y) > 0 else 2.0
             segments = []
             sec_len = 5.0
@@ -1653,7 +1654,7 @@ class InstrumentPresenceNode(BaseNode):
         edges = bc.bar_edges_from_measure_map(measure_map)
         activity, levels, labels = {}, {}, dict(self.STEM_LABELS)
         for stem, path in paths.items():
-            y, sr = librosa.load(path, sr=11025, mono=True)
+            y, sr = _load_audio(path, sr=11025, mono=True)
             lv = bc.bar_levels_db(y, sr, edges)
             act = bc.stem_activity(lv)
             hold = self.VOCAL_HOLD if stem == "vocals" else self.DEFAULT_HOLD
@@ -1695,7 +1696,7 @@ class InstrumentPresenceNode(BaseNode):
             y = blackboard.get_val("y")
             sr = blackboard.get_val("sr", 22050)
             if y is None and audio_path and os.path.exists(audio_path):
-                y, sr = librosa.load(audio_path, sr=sr, mono=True)
+                y, sr = _load_audio(audio_path, sr=sr, mono=True)
 
             for m in measure_map:
                 m_num = m.get("measure", 1)

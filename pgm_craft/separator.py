@@ -10,6 +10,7 @@ import os
 import shutil
 from pgm_craft.enhancer import AudioEnhancerEngine
 from pgm_craft.determinism import reseed_for_inference
+from pgm_craft.audio_io import load_audio as _load_audio
 
 SOTA_MODEL_REGISTRY = {
     "4stem": {"name": "HTDemucs v4 (4-Stem)", "model_file": "htdemucs_ft", "input_prerequisite": "general_audio"},
@@ -51,7 +52,7 @@ class StemInputGuardAdapter:
             raise FileNotFoundError(f"音訊檔案不存在: {audio_path}")
 
         # 讀取 Raw 音訊
-        y, sr = librosa.load(audio_path, sr=None, mono=False)
+        y, sr = _load_audio(audio_path, sr=None, mono=False)
 
         # 1. 採樣率適配 (Resampling)
         if sr != target_sr:
@@ -148,7 +149,7 @@ class CascadedStemSeparator:
 
         model = get_model(model_name)
         model.eval()
-        wav_raw, sr = librosa.load(audio_path, sr=model.samplerate, mono=False)
+        wav_raw, sr = _load_audio(audio_path, sr=model.samplerate, mono=False)
         if wav_raw.ndim == 1:
             wav_raw = np.stack([wav_raw, wav_raw])
         wav = torch.from_numpy(wav_raw).float().unsqueeze(0)
@@ -193,7 +194,7 @@ class CascadedStemSeparator:
         except Exception as e:
             print(f"[4-Stem Demucs Fallback] {e} — 改用 HPSS DSP 降級分離")
             import librosa, soundfile as sf, numpy as np
-            y, sr = librosa.load(audio_path, sr=44100, mono=False)
+            y, sr = _load_audio(audio_path, sr=44100, mono=False)
             if y.ndim == 1: y = np.stack([y, y])
             y_harm, y_perc = librosa.effects.hpss(y[0])
             sf.write(vocal_path, y_harm.astype(np.float32), sr)
@@ -240,7 +241,7 @@ class CascadedStemSeparator:
             except Exception as e2:
                 print(f"[6-Stem DSP Fallback] {e2} — 改用 HPSS DSP 最終降級")
                 import librosa, soundfile as sf, numpy as np
-                y, sr = librosa.load(audio_path, sr=44100, mono=True)
+                y, sr = _load_audio(audio_path, sr=44100, mono=True)
                 y_harm, y_perc = librosa.effects.hpss(y)
                 sf.write(vocal_path,  y_harm.astype(np.float32), sr)
                 sf.write(drums_path,  y_perc.astype(np.float32), sr)
@@ -276,7 +277,7 @@ class CascadedStemSeparator:
             import numpy as np
             from scipy.signal import butter, filtfilt
 
-            y, sr = librosa.load(target_input, sr=22050, mono=True)
+            y, sr = _load_audio(target_input, sr=22050, mono=True)
             # Presence Early Exit Guard: RMS 能量 < 0.001 (-60dB / -40dB 接近靜音)
             rms = float(np.sqrt(np.mean(y ** 2))) if len(y) > 0 else 0.0
             if rms < 0.001:
@@ -326,7 +327,7 @@ class CascadedStemSeparator:
         try:
             import librosa
             import numpy as np
-            y, sr = librosa.load(target_input, sr=22050, mono=True)
+            y, sr = _load_audio(target_input, sr=22050, mono=True)
             rms = float(np.sqrt(np.mean(y ** 2))) if len(y) > 0 else 0.0
             if rms < 0.001:
                 print(f"[Presence Early Exit Guard] 🛡️ 貝斯軌能量低於門檻 (RMS={rms:.6f} < 0.001)，早停跳過 Bass 細分。")
@@ -378,7 +379,7 @@ class CascadedStemSeparator:
             print(f"[Vocals Demucs Fallback] {e} — 改用 HPSS 諧波分離")
             try:
                 import librosa, soundfile as sf, numpy as np
-                y, sr = librosa.load(audio_path, sr=22050, mono=True)
+                y, sr = _load_audio(audio_path, sr=22050, mono=True)
                 y_harm, y_perc = librosa.effects.hpss(y)
                 sf.write(vocal_path, y_harm.astype(np.float32), sr)
                 sf.write(inst_path,  y_perc.astype(np.float32), sr)
@@ -411,7 +412,7 @@ class CascadedStemSeparator:
             print(f"[Drums Demucs Fallback] {e} — 改用 HPSS 降級分離")
             try:
                 import librosa, soundfile as sf, numpy as np
-                y, sr = librosa.load(audio_path, sr=22050, mono=True)
+                y, sr = _load_audio(audio_path, sr=22050, mono=True)
                 y_harm, y_perc = librosa.effects.hpss(y)
                 sf.write(drums_path,    y_perc.astype(np.float32), sr)
                 sf.write(no_drums_path, y_harm.astype(np.float32), sr)
@@ -445,7 +446,7 @@ class CascadedStemSeparator:
             try:
                 import librosa, soundfile as sf, numpy as np
                 from scipy.signal import butter, filtfilt
-                y, sr = librosa.load(audio_path, sr=22050, mono=True)
+                y, sr = _load_audio(audio_path, sr=22050, mono=True)
                 b, a = butter(4, 250.0 / (sr / 2.0), btype='low')
                 y_bass = filtfilt(b, a, y)
                 sf.write(bass_path,  y_bass.astype(np.float32), sr)
@@ -705,7 +706,7 @@ class CascadedStemSeparator:
             import librosa, soundfile as sf, numpy as np
             from scipy.signal import butter, filtfilt
 
-            y, sr = librosa.load(audio_path, sr=22050, mono=True)
+            y, sr = _load_audio(audio_path, sr=22050, mono=True)
             nyq = sr / 2.0
             # 觀眾尖叫與歡呼主要集中在 1.5kHz - 7.5kHz 頻段
             b_c, a_c = butter(4, [1500.0 / nyq, 7500.0 / nyq], btype='band')
@@ -729,7 +730,7 @@ class CascadedStemSeparator:
         try:
             import librosa, soundfile as sf, numpy as np
 
-            y, sr = librosa.load(audio_path, sr=22050, mono=True)
+            y, sr = _load_audio(audio_path, sr=22050, mono=True)
             # 取開頭前 8 秒，並加強人聲語音頻段 (300Hz - 3.4kHz)
             max_samples = min(len(y), int(sr * 8.0))
             y_head = y[:max_samples]
@@ -755,7 +756,7 @@ class CascadedStemSeparator:
             import librosa, soundfile as sf, numpy as np
             from scipy.signal import butter, filtfilt
 
-            y, sr = librosa.load(audio_path, sr=22050, mono=True)
+            y, sr = _load_audio(audio_path, sr=22050, mono=True)
             nyq = sr / 2.0
             # 拍手聲響指高頻脈衝 > 3.0kHz
             b_p, a_p = butter(4, 3000.0 / nyq, btype='high')
@@ -816,7 +817,7 @@ class PeelCoreTrioStemSeparator(CascadedStemSeparator):
 
         scores = {"guitar": 0.0, "piano": 0.0, "strings": 0.0}
         try:
-            y, sr = librosa.load(audio_path, sr=22050, mono=True, duration=30.0)
+            y, sr = _load_audio(audio_path, sr=22050, mono=True, duration=30.0)
             if len(y) == 0:
                 return scores
 
@@ -902,7 +903,7 @@ class PeelCoreTrioStemSeparator(CascadedStemSeparator):
         import numpy as np, librosa
         scores = {"organ": 0.0, "sub_bass_808": 0.0, "glockenspiel": 0.0}
         try:
-            y, sr = librosa.load(audio_path, sr=22050, mono=True, duration=30.0)
+            y, sr = _load_audio(audio_path, sr=22050, mono=True, duration=30.0)
             if len(y) == 0:
                 return scores
             stft = np.abs(librosa.stft(y))
@@ -950,7 +951,7 @@ class PeelCoreTrioStemSeparator(CascadedStemSeparator):
         import numpy as np, librosa
         scores = {"synth_pads": 0.0, "brass": 0.0, "saxophone": 0.0, "accordion": 0.0}
         try:
-            y, sr = librosa.load(audio_path, sr=22050, mono=True, duration=30.0)
+            y, sr = _load_audio(audio_path, sr=22050, mono=True, duration=30.0)
             if len(y) == 0:
                 return scores
             stft = np.abs(librosa.stft(y))
@@ -993,7 +994,7 @@ class PeelCoreTrioStemSeparator(CascadedStemSeparator):
         """頻譜存在度啟發式（**不是 CLAP**，不看任何文字描述）：能量 × 0.15 + (1 − 頻譜平坦度) × 0.3，截到 0–1。"""
         import numpy as np, librosa
         try:
-            y, sr = librosa.load(audio_path, sr=22050, mono=True, duration=15.0)
+            y, sr = _load_audio(audio_path, sr=22050, mono=True, duration=15.0)
             if len(y) == 0:
                 return 0.0
             stft = np.abs(librosa.stft(y))
@@ -1045,8 +1046,8 @@ class PeelCoreTrioStemSeparator(CascadedStemSeparator):
         """計算減算前後殘音軌之 Formant 變形與頻譜破壞率 (0.0 ~ 1.0)"""
         import numpy as np, librosa
         try:
-            y_orig, sr = librosa.load(orig_path, sr=22050, mono=True, duration=15.0)
-            y_res, _ = librosa.load(residual_path, sr=22050, mono=True, duration=15.0)
+            y_orig, sr = _load_audio(orig_path, sr=22050, mono=True, duration=15.0)
+            y_res, _ = _load_audio(residual_path, sr=22050, mono=True, duration=15.0)
             min_len = min(len(y_orig), len(y_res))
             if min_len == 0:
                 return 0.0

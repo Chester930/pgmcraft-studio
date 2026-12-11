@@ -3,6 +3,7 @@ import soundfile as sf
 import numpy as np
 from pgm_craft.workflow.nodes import BaseNode, Blackboard, NodeStatus, SequenceNode, FallbackNode
 from pgm_craft.analyzer import MusicAnalyzer
+from pgm_craft.audio_io import load_audio as _load_audio
 
 
 def _to_mono(y):
@@ -371,7 +372,7 @@ class AnchorTransientSnapNode(BaseNode):
         try:
             import librosa
 
-            y, sr = librosa.load(path, sr=22050, mono=True)
+            y, sr = _load_audio(path, sr=22050, mono=True)
             onset_env = librosa.onset.onset_strength(y=y, sr=sr, hop_length=256)
             times = librosa.times_like(onset_env, sr=sr, hop_length=256)
 
@@ -1220,7 +1221,7 @@ class SteadyPercussionCountAnchorNode(BaseNode):
         抓不到。視窗之間重疊，同一下擊點在重疊區間可能被兩個視窗都抓到，
         最後合併容差內的重複點。"""
         import librosa
-        y, sr = librosa.load(path, sr=22050, mono=True)
+        y, sr = _load_audio(path, sr=22050, mono=True)
         duration = len(y) / sr
 
         all_onsets = set()

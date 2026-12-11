@@ -8,6 +8,7 @@ import numpy as np
 import soundfile as sf
 import librosa
 import mido
+from pgm_craft.audio_io import load_audio as _load_audio
 
 
 TICKS_PER_BEAT = 480
@@ -31,7 +32,7 @@ class PGMSynthesizer:
         preserves the requested boost instead of clipping it during PCM encoding.
         """
         os.makedirs(output_dir, exist_ok=True)
-        y, sr = librosa.load(audio_path, sr=22050, mono=True)
+        y, sr = _load_audio(audio_path, sr=22050, mono=True)
         total_samples = len(y)
         click_audio = np.zeros(total_samples)
 

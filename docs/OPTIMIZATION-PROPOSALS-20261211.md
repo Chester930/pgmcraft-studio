@@ -149,6 +149,7 @@
 - `librosa.load(` 在 `pgm_craft/` 共 38 處；同一首歌在不同節點以不同取樣率反覆解碼。
 - `Blackboard.get_cached_artifact` / `set_cached_artifact`（依音檔 hash 的 JSON 快取）已實作，但**全專案沒有任何呼叫**。
 - **建議：** 加一個 `load_audio(path, sr, mono)` 共用函式（記憶體 LRU，以 path+mtime+sr 為鍵），節點改呼叫它；重型模型輸出（beat、chord、stem 分析、PANNs 分數）改用 `set_cached_artifact` 依 hash 快取，重跑同一首只算一次。樂團譜任務中，快取讓 15 首重產從數十分鐘降到只跑改過的步驟。
+- **已處理（本分支，2026-12-11）：** 新增 `pgm_craft/audio_io.py::load_audio`（與 `librosa.load` 同介面），8 個檔案的 38 處呼叫全部改走它；行程內 LRU 快取，鍵含路徑、mtime、大小與所有參數，回傳複本，上限 `PGM_AUDIO_CACHE_MB`（預設 512，設 0 停用）。尚未以完整流程量測實際節省的時間；模型輸出依 hash 存檔（`set_cached_artifact`）仍未接上。
 
 ### 5.4 測試與相依套件
 
