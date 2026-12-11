@@ -189,7 +189,10 @@
 | `subtitles_srt` | `str` | `PodcastSpeechNode` | 字幕 SRT 檔路徑 |
 | `transcript_json` | `str` | `PodcastSpeechNode` | 逐字稿 JSON 路徑 |
 | `instrument_presence_json` | `str` | `InstrumentPresenceNode` | 配器存在性矩陣 JSON |
-| `instrument_matrix` | `list[dict]` | `InstrumentPresenceNode` | 逐小節配器動態矩陣 |
+| `instrument_matrix` | `list[dict]` | `InstrumentPresenceNode` | 逐小節配器動態矩陣；有分軌時 `stem_based=True`，另含 `{stem}_present` 與 `instruments` |
+| `instrument_events` | `list[dict]` | `InstrumentPresenceNode` | 樂器進出事件 `{"bar", "measure", "labels": ["Dr in", "Pn out"]}`；無分軌時為空 |
+| `section_instrument_summary` | `list[dict]` | `InstrumentPresenceNode` | 每段落的小節範圍、在場樂器與段內進出；需要 `sections` |
+| `stem_sublabel_scores` | `dict` | caller / optional classifier（例如 PANNs） | `{"other": {"Str": [...], "Org": [...]}, "piano": {"EP": [...]}}` 逐小節分數，供 other / piano 軌細分 |
 | `sections` | `list[dict]` | `SectionStructureNode` | 樂曲段落分析 |
 | `sections_json` | `str` | `SectionStructureNode` | 樂曲段落結構 JSON 檔路徑 |
 | `measure_map_json` | `str` | `MeasureMapNode` | 獨立小節地圖 JSON 檔路徑 |
@@ -297,7 +300,7 @@ Validation entry 格式：
 | `BasicPitchNode` | `audio_path`, `beats` | `output_dir`, `target_analysis_path` | `melody_lead_midi` |
 | `CREPEPitchNode` | `audio_path` | `output_dir`, `y`, `sr` | `vocal_pitch_midi`, `pitch_contour_json` |
 | `PodcastSpeechNode` | `audio_path` | `output_dir`, `y`, `sr` | `subtitles_srt`, `transcript_json` |
-| `InstrumentPresenceNode` | `audio_path` | `output_dir`, `measure_map`, `y`, `sr` | `instrument_presence_json`, `instrument_matrix` |
+| `InstrumentPresenceNode` | `measure_map` | `audio_path`, `output_dir`, `y`, `sr`, `stems`, `sections`, `stem_sublabel_scores` | `instrument_presence_json`, `instrument_matrix`, `instrument_events`, `section_instrument_summary` |
 | `HybridPitchNode` | `audio_path` | `output_dir`, `beats`, `y`, `sr` | `vocal_lead_quantized_midi` |
 
 

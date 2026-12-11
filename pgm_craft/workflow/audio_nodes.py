@@ -7,6 +7,7 @@ import os
 import re
 import json
 import numpy as np
+from typing import Optional
 
 import librosa
 from pgm_craft.workflow.nodes import BaseNode, NodeStatus, Blackboard
@@ -1569,16 +1570,62 @@ class PodcastSpeechNode(BaseNode):
 
 
 class InstrumentPresenceNode(BaseNode):
-    """Analyzes per-measure instrument presence & spectral matrix (Drums, Bass, Vocals, Melody)."""
+    """Analyzes per-measure instrument presence & spectral matrix (Drums, Bass, Vocals, Melody).
+
+    有分軌（blackboard `stems` 內含 drums / bass / vocals / guitar / piano / other 檔案）時改走
+    stem-based 判定（`pgm_craft.band_chart`）：逐軌逐小節 RMS、相對該軌大聲程度的門檻、防抖，
+    並輸出樂器進出事件與段落樂器摘要；沒有分軌時沿用整首混音的頻帶判定（legacy）。
+    """
     required_keys = ["measure_map"]
-    optional_keys = ["audio_path", "output_dir", "y", "sr"]
-    output_keys = ["instrument_matrix", "instrument_presence_json"]
+    optional_keys = ["audio_path", "output_dir", "y", "sr", "stems", "sections", "stem_sublabel_scores"]
+    output_keys = ["instrument_matrix", "instrument_presence_json", "instrument_events", "section_instrument_summary"]
+
+    STEM_LABELS = {"vocals": "Vo", "drums": "Dr", "bass": "Bs", "guitar": "Gtr", "piano": "Pn", "other": "Kb"}
+    VOCAL_HOLD = 4
+    DEFAULT_HOLD = 2
 
     def __init__(self):
         super().__init__("InstrumentPresenceNode")
 
+    def _stem_based(self, blackboard: Blackboard, measure_map: list) -> Optional[dict]:
+        from pgm_craft import band_chart as bc
+        stems = blackboard.get_val("stems") or {}
+        paths = {k: stems[k] for k in self.STEM_LABELS if isinstance(stems.get(k), str) and os.path.exists(stems[k])}
+        if not paths or not measure_map:
+            return None
+        edges = bc.bar_edges_from_measure_map(measure_map)
+        activity, levels, labels = {}, {}, dict(self.STEM_LABELS)
+        for stem, path in paths.items():
+            y, sr = librosa.load(path, sr=11025, mono=True)
+            lv = bc.bar_levels_db(y, sr, edges)
+            act = bc.stem_activity(lv)
+            hold = self.VOCAL_HOLD if stem == "vocals" else self.DEFAULT_HOLD
+            levels[stem] = [round(v, 1) for v in lv]
+            activity[stem] = bc.debounce(act, hold)
+        # optional：other / piano 依逐小節分類分數細分（例如 PANNs → {"other": {"Str": [...], "Org": [...]}}）
+        sub_scores = blackboard.get_val("stem_sublabel_scores") or {}
+        for stem, default in (("other", "Kb"), ("piano", "Pn")):
+            if stem in activity and sub_scores.get(stem):
+                parts = bc.assign_stem_sublabels(sub_scores[stem], activity.pop(stem), default=default)
+                labels.pop(stem, None)
+                for g, act in parts.items():
+                    if any(act):
+                        activity[f"{stem}:{g}"] = act
+                        labels[f"{stem}:{g}"] = g
+        events = bc.activity_events(activity, labels)
+        sections = blackboard.get_val("sections") or []
+        summary = bc.section_instrument_summary(sections, measure_map, activity, labels) if sections else []
+        return {"activity": activity, "levels": levels, "labels": labels, "events": events, "summary": summary}
+
     def execute(self, blackboard: Blackboard) -> NodeStatus:
         measure_map = blackboard.get_val("measure_map") or []
+        try:
+            stem_result = self._stem_based(blackboard, measure_map)
+        except Exception as exc:
+            print(f"[BT Node: {self.name}] Stem-based presence failed ({exc}); falling back to mix analysis.")
+            stem_result = None
+        if stem_result is not None:
+            return self._export_stem_based(blackboard, measure_map, stem_result)
         audio_path = blackboard.get_val("audio_path")
         output_dir = blackboard.get_val("output_dir", "outputs")
         os.makedirs(output_dir, exist_ok=True)
@@ -1635,7 +1682,42 @@ class InstrumentPresenceNode(BaseNode):
 
         blackboard.set_val("instrument_matrix", matrix)
         blackboard.set_val("instrument_presence_json", json_path)
+        blackboard.set_val("instrument_events", [])
+        blackboard.set_val("section_instrument_summary", [])
         print(f"[BT Node: {self.name}] Exported instrument presence matrix to {json_path}.")
+        return NodeStatus.SUCCESS
+
+    def _export_stem_based(self, blackboard: Blackboard, measure_map: list, res: dict) -> NodeStatus:
+        output_dir = blackboard.get_val("output_dir", "outputs")
+        os.makedirs(output_dir, exist_ok=True)
+        json_path = os.path.join(output_dir, "instrument_presence.json")
+        act = res["activity"]
+        matrix = []
+        for i, m in enumerate(measure_map):
+            row = {
+                "measure": m.get("measure", i + 1),
+                "start_time": m.get("start_time", 0.0),
+                "end_time": m.get("end_time", m.get("start_time", 0.0) + 2.0),
+                "stem_based": True,
+                "instruments": [res["labels"][k] for k, a in act.items() if i < len(a) and a[i]],
+            }
+            for k, a in act.items():
+                row[f"{k}_present"] = bool(a[i]) if i < len(a) else False
+            # legacy keys（下游既有欄位）
+            row["bass_present"] = row.get("bass_present", False)
+            row["drums_present"] = row.get("drums_present", False)
+            row["vocal_present"] = row.get("vocals_present", False)
+            matrix.append(row)
+        events = [dict(e, measure=measure_map[e["bar"]].get("measure", e["bar"] + 1)) for e in res["events"]]
+        with open(json_path, "w", encoding="utf-8") as f:
+            json.dump({"instrument_presence": matrix, "events": events, "sections": res["summary"],
+                       "labels": res["labels"], "levels_db": res["levels"], "method": "stem_based"},
+                      f, ensure_ascii=False, indent=2)
+        blackboard.set_val("instrument_matrix", matrix)
+        blackboard.set_val("instrument_presence_json", json_path)
+        blackboard.set_val("instrument_events", events)
+        blackboard.set_val("section_instrument_summary", res["summary"])
+        print(f"[BT Node: {self.name}] Stem-based presence: {len(act)} parts, {len(events)} in/out events -> {json_path}.")
         return NodeStatus.SUCCESS
 
 

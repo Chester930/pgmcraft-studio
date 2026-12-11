@@ -101,6 +101,38 @@ annotation 檔可用純文字、CSV、TSV 或 JSON。每列可只放 `time_secon
 - https://sonicvisualiser.org/
 - https://sonicvisualiser.org/features.html
 
+## 樂團譜（段落／和弦／樂器進出）相關
+
+2026-12 樂團譜草稿任務實際使用或評估過的研究；實測數字見 [`BAND-CHART-DRAFT-LESSONS-20261211.md`](BAND-CHART-DRAFT-LESSONS-20261211.md)，後續建議見 [`OPTIMIZATION-PROPOSALS-20261211.md`](OPTIMIZATION-PROPOSALS-20261211.md)。
+
+| 來源 | 參考重點 | 對 PGMCraft 的意義 |
+|------|----------|--------------------|
+| Foscarin, Schlüter, Widmer — Beat This! (ISMIR 2024) | 不用 DBN 後處理，以 shift-tolerant loss 訓練，對拍號／速度變化較穩 | 已是 BarStart v2 候選；本次實測主要價值是抓倍速／半速爭議 |
+| Kim, Nam — All-In-One (WASPAA 2023) | 以分軌頻譜為輸入，同時預測 beat／downbeat 與段落邊界、功能標籤（intro / verse / chorus …），套件 `allin1` | 可作為 `SectionStructureNode` 的神經網路候選，段落標籤直接對應樂團譜 |
+| Jiang, Chen, Li, Xia — Large-Vocabulary Chord Transcription via Chord Structure Decomposition (ISMIR 2019)，套件 `lv-chordia` | 和弦結構分解，支援大詞彙和弦 | 作為第二和弦候選；本次與 madmom 合併後 89.8% → 91.8% |
+| Zehren, Alunno, Bientinesi — ADTOF (ISMIR 2021)；ADTOF-YT (Signals 2023) | 以節奏遊戲社群標註建立的大型非合成鼓譜資料集與模型 | 鼓譜轉錄 → 過門與 groove；**資料／模型授權為非商業，需先確認** |
+| Kong et al. — PANNs (2020)，`panns_inference`（MIT） | AudioSet 527 類音訊標籤 | other / piano 軌細分（弦樂、風琴、電鋼琴…）；合成器辨識力弱 |
+| Wu, Chen et al. — LAION-CLAP（arXiv 2211.06687） | 音訊-文字對比學習，可用自由文字做 zero-shot 分類 | 候選：用「synth pad」「synth lead」等文字細分合成器（未驗證） |
+| Rouard, Massa, Défossez — HT Demucs (ICASSP 2023) | 時域＋頻域 Transformer 分軌，額外資料下 MUSDB 9.20 dB SDR | 目前 6-stem 分軌來源 |
+| Lu, Wang, Kong, Hung — BS-RoFormer（SDX'23 第一名）；Mel-Band RoFormer (2023) | Band-split + RoPE Transformer；Mel-Band 版在 vocals / drums / other 更好 | 減少 piano ↔ guitar 串音的候選 |
+| Noland, Sandler (ISMIR 2006)；Chai, Vercoe；Mearns（QMUL 博論） | 以 24 調 HMM 在和弦序列上偵測調性與轉調 | `band_chart.track_key_changes` 採同一思路（順階和弦樣板 + Viterbi） |
+| Raffel et al. — mir_eval (ISMIR 2014) | 和弦、段落、節拍等標準評估指標的參考實作 | 和弦／段落評估應改用 mir_eval，數字才可與文獻比較 |
+
+連結：
+
+- https://arxiv.org/abs/2407.21658
+- https://arxiv.org/abs/2307.16425
+- https://github.com/music-x-lab/ISMIR2019-Large-Vocabulary-Chord-Recognition
+- https://arxiv.org/abs/2111.11737
+- https://www.mdpi.com/2624-6120/4/4/42
+- https://github.com/qiuqiangkong/panns_inference
+- https://github.com/LAION-AI/CLAP
+- https://arxiv.org/abs/2211.08553
+- https://arxiv.org/abs/2309.02612
+- https://arxiv.org/abs/2310.01809
+- https://archives.ismir.net/ismir2006/paper/000091.pdf
+- https://archives.ismir.net/ismir2014/paper/000320.pdf
+
 ## 目前採用策略
 
 Phase 1 不追求一次整合所有演算法，而是採用穩定優先策略：

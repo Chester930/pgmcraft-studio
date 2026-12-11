@@ -6,6 +6,8 @@
 **輸出：** `C:\Users\666\Downloads\樂團譜草稿\{NN}_{歌名}.pdf` 與 `00_段落與樂器總表.pdf`
 
 > 本文件記錄這次任務實際驗證過的模型組合、數字與教訓，以及哪些可以接進 PGMCraft 的 BT 流程。標「未驗證」者僅為構想。
+>
+> **2026-12-11 更新：** 其中的純演算法已移植為 `pgm_craft/band_chart.py`（測試 `tests/test_band_chart.py`），`InstrumentPresenceNode` 已改用分軌判定；後續優化建議見 [`OPTIMIZATION-PROPOSALS-20261211.md`](OPTIMIZATION-PROPOSALS-20261211.md)。
 
 ---
 

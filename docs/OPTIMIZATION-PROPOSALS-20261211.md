@@ -1,0 +1,104 @@
+# PGMCraft 優化建議（依據樂團譜任務實測、參考文獻與程式現況）
+
+**日期：** 2026-12-11
+**分支：** `feat/band-chart-integration`
+**依據：**
+- 樂團譜草稿任務 15 首實歌的實測（[`BAND-CHART-DRAFT-LESSONS-20261211.md`](BAND-CHART-DRAFT-LESSONS-20261211.md)）
+- 參考文獻（已查證，列於 [`REFERENCES.md`](REFERENCES.md)「樂團譜（段落／和弦／樂器進出）相關」）
+- 本次閱讀的程式現況（下表「現況」欄附檔案位置）
+
+> 標記說明：**已實作（本分支）**＝程式與測試已在本分支；**建議**＝尚未實作；**未驗證**＝只有構想或文獻依據，未在本專案資料上量測。
+
+---
+
+## 0. 本分支已整合的內容
+
+| 項目 | 位置 | 狀態 |
+|---|---|---|
+| 純函式模組：平均間隔 BPM、倍速爭議偵測、分軌樂器進出、段落樂器摘要、other / piano 軌細分、鼓過門偵測、雙和弦仲裁、候選轉調點、人工覆寫 | `pgm_craft/band_chart.py` | 已實作（本分支），`tests/test_band_chart.py` 16 項 |
+| `InstrumentPresenceNode` 有分軌時改走 stem-based 判定，新增 `instrument_events`、`section_instrument_summary`；無分軌時沿用舊頻帶判定 | `pgm_craft/workflow/audio_nodes.py` | 已實作（本分支），舊測試不變 |
+| 黑板契約、參考文獻 | `docs/BLACKBOARD-CONTRACT.md`、`docs/REFERENCES.md` | 已更新 |
+
+尚未接進預設 BT 樹的部分（例如轉調偵測、和弦仲裁、鼓過門），目前是可被節點呼叫的函式，接線見下方各項。
+
+---
+
+## 1. 優先度高
+
+### 1.1 段落分析換成真正的模型（目前是固定比例佔位）
+
+- **現況：** `SectionStructureNode`（`pgm_craft/workflow/audio_nodes.py`）把全曲依固定比例切成 Intro 15%／Verse 35%／Chorus 35%／Outro，沒有分析音訊。下游的段落吸附（Pass 165）、Marker 匯出、Live 提詞器都建立在這個結果上。
+- **建議：** 加一個 `AllInOneSectionNode`（optional，失敗時 fallback 回現有節點），用 All-In-One（Kim & Nam, WASPAA 2023，`allin1` 套件）輸出段落邊界與功能標籤（intro / verse / chorus / bridge / outro）。它本身就吃分軌頻譜，也同時輸出 beat / downbeat，可多一個 downbeat 候選。
+- **依據：** 樂團譜任務 15 首都用 allin1 切段，再以人工覆寫修正少數段落；固定比例在任何一首都不會對。
+- **再加一層：** 同一功能標籤的段落編號（A1 / A2、C1 / C2），以及 `band_chart.apply_band_overrides` 的人工覆寫。
+
+### 1.2 建立「和弦／段落／樂器」的真值集與 mir_eval 評估
+
+- **現況：** 節拍已有 70 ms reference 評估與 `golden_benchmark.py`；和弦、段落、樂器進出沒有任何客觀數字，改了也無法判斷變好或變壞。
+- **建議：** 延伸 golden benchmark：每首存一份人工確認過的 `chords`（逐小節）、`sections`（邊界＋標籤）、`instrument_events`。評估用 mir_eval（Raffel et al., ISMIR 2014）的 `chord`（WCSR、root / majmin）與 `segment`（boundary hit rate、pairwise F）函式，數字才能和文獻比較。
+- **資料來源：** 樂團譜任務的使用者排練回報，每修一次就是一筆真值；15 首的初稿與修正紀錄在 `D:\Users\666\Desktop\樂團譜草稿\tool\`。
+- **教訓：** 和弦真值若由某一模型對齊而來，該模型會被高估；兩種對齊都要報（實測 madmom 對齊 89.8% vs lv 對齊 86.1%）。
+
+### 1.3 加入第二個機器學習和弦模型，並以仲裁規則合併
+
+- **現況：** `MusicAnalyzer.analyze_chords`（`pgm_craft/analyzer.py`）用 chroma 對和弦樣板做內積，每小節取一個；`GridConstrainedChordNode` 再做半小節平滑。
+- **建議：** 新增 optional 候選節點（lv-chordia：Jiang et al., ISMIR 2019；或 madmom CNN），輸出逐小節候選後交給 `band_chart.arbitrate_chords`：同根音由第二模型決定大小調、異根音需第三來源同意，否則列為 `alt` 給人工看。
+- **依據：** 15 首實測，單模型 89.8% → 合併 91.8%。
+- **注意：** 先完成 1.2，才能確認在本專案素材上的效益。
+
+### 1.4 調性改為「逐段」：自動轉調偵測
+
+- **現況：** `KeyChordAnalysisNode` 只輸出一個全曲 `estimated_key`。
+- **建議：** 在和弦之後加 `KeyChangeNode`，呼叫 `band_chart.track_key_changes(逐小節和弦, section_starts=段落起點)`，輸出 `key_changes`（候選），Marker 與提詞器依段落顯示調性與級數（`band_chart.degree_of`）。
+- **依據：** 以順階和弦樣板＋Viterbi 偵測調性變化，與 Noland & Sandler（ISMIR 2006）、Mearns（QMUL 博論）在和弦序列上用 HMM 偵測轉調的思路相同。實測：你的微笑 Gb→Eb→Gb→Eb 三次轉調全部對到段落起點，11 首單一調性無誤報；三天三夜、存在、眉飛色舞有候選點待人工確認。
+- **限制：** 輸入和弦錯，轉調點就會錯；結果應標示為候選。
+
+---
+
+## 2. 優先度中
+
+### 2.1 分軌改用 RoFormer 系列，降低樂器判定的串音
+
+- **現況：** `separator.py` 已列 BS-RoFormer、Mel-Band RoFormer 的 checkpoint 設定；樂器判定目前以 htdemucs_6s 為主。
+- **建議：** 樂器進出與細分改吃 RoFormer 分出的 vocals / drums，再以 htdemucs_6s 取 guitar / piano / other；以 1.2 的樂器真值比較兩者。
+- **依據：** BS-RoFormer 為 SDX'23 音樂分軌第一名（Lu et al., 2023）；Mel-Band RoFormer 在 vocals / drums / other 優於 BS-RoFormer（2023）。HT Demucs 在額外資料下 MUSDB 9.20 dB（Rouard et al., ICASSP 2023）。樂團譜任務中 htdemucs_6s 的 piano 軌常被判成吉他，代表串音明顯。（未驗證於本專案）
+
+### 2.2 鼓譜轉錄 → 過門提示與 groove
+
+- **現況：** `DrumFillDetectionNode` 以 kick / snare anchors 與能量判斷過門，用途是避開 transient snap。
+- **建議：** 若有鼓譜音符（ADTOF 類模型輸出），用 `band_chart.detect_drum_fills`：實測段落前小節命中 34% vs 其他小節 6%（5.7 倍；能量法 1.8 倍）。過門也可直接成為 Live 提詞器的「下一段要進了」提示。
+- **授權：** ADTOF 資料與模型為非商業授權，商用前需另找替代或取得授權；先以 optional plugin 形式存在。
+
+### 2.3 倍速／半速改為明確決策，不要讓模型默默選
+
+- **現況：** BeatNet、Beat This!、Librosa 融合後輸出單一網格。
+- **建議：** 用 `band_chart.tempo_octave_candidates` 偵測兩個 tracker 速度比接近 2 的情況，報告中標示並讓使用者選；預設取低速，但保留「倍速會影響小節與段落切法」的覆寫（實例：戀愛ING 使用者要 197）。
+- **依據：** 15 首中 3 首出現倍速爭議；Beat This!（Foscarin et al., ISMIR 2024）不用 DBN，對速度與拍號變化比較穩，適合做這個仲裁的第二意見。
+
+### 2.4 報告中的 BPM 改用平均間隔
+
+- **現況：** 例如 `beat_tracking_bt.py` gap reinforcement 報告以 `60 / median(intervals)` 計算 tempo。
+- **建議：** 對外顯示的單一 BPM 改用 `band_chart.mean_interval_bpm`。拍點以 10 / 20 ms 幀輸出時，中位數會被量化（測試案例：165 BPM 量化後中位數得到 166.7）。速度曲線（逐拍 BPM）不受影響。
+
+### 2.5 other 軌細分：先 PANNs，合成器再試 CLAP
+
+- **現況：** `stem_sublabel_scores` 介面已在 `InstrumentPresenceNode` 支援；分類器本身尚未接入。
+- **建議：** 以 optional adapter 接 PANNs（`panns_inference`，MIT）產生 Str / Org / Brass / EP 等分數。合成器的 Pad / Lead 分不出來，可試 LAION-CLAP 以文字（"synth pad"、"synth lead"、"organ"）做 zero-shot 比對。（未驗證；文獻指出 CLAP 類模型在單音樂器資料集上表現好，但混音分軌上未知）
+
+---
+
+## 3. 優先度低／產品面
+
+1. **Live 提詞器加樂器進出與過門提示：** `live_dashboard.html` 已有小節、和弦、歌詞；加上 `instrument_events`（「下一段 Pn in」）、過門小節與轉調點，對現場樂手最直接。
+2. **人工覆寫檔成為正式輸入：** 段落、轉調點、存疑區間（大小調不確定的小節）以一個 JSON 輸入，重產時套用（`band_chart.apply_band_overrides`）。這比反覆調模型參數有效，也正好累積 1.2 的真值。
+3. **重型模型以獨立環境執行、結果快取：** torch／torchaudio 版本互相牽制（例：torch 2.15 沒有對應的 CPU torchaudio wheel）。樂團譜任務以每個模型一個 Docker 映像、JSON 交換結果，CPU 上 15 首每種模型約 10 分鐘；結果依音檔 hash 快取（`Blackboard.get_cached_artifact` 已有基礎）。
+
+---
+
+## 4. 建議執行順序
+
+1. 1.2 真值集與 mir_eval 評估（之後每項都用它判斷）。
+2. 1.1 段落模型（影響最多下游輸出）。
+3. 1.4 轉調偵測接線（演算法已在本分支）。
+4. 1.3 第二和弦模型。
+5. 2.x 依評估結果決定。
