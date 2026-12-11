@@ -74,6 +74,15 @@ def print_cli_diagnostics(report: dict):
         if not has_warnings:
             print("  ✅ All node contract validations PASSED!")
 
+    degradations = report.get("node_degradations", [])
+    print("-" * 65)
+    if degradations:
+        print(f" ⚠️ Degraded results ({len(degradations)}) — 以下結果為出錯或缺資料後的替代值，可信度較低：")
+        for d in degradations:
+            print(f"  - [{d.get('node')}] fallback={d.get('fallback')} ({d.get('reason')})")
+    else:
+        print(" ✅ No degraded node results.")
+
     print("=" * 65 + "\n")
 
 

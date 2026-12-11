@@ -142,6 +142,7 @@
 
 - `except Exception` 在 6 個主要檔案共 116 處（beat_tracking_bt 28、separator 24、stem_separation_bt 20、audio_nodes 17、audio_quality_bt 16、export_bt 11）。許多分支在失敗後仍回傳 `SUCCESS` 並填入預設值，例如 `InstrumentPresenceNode` 舊路徑失敗時輸出「每小節鼓、貝斯、人聲全部在場」。
 - **建議：** 統一一個 blackboard 欄位（例如 `node_degradations: [{"node", "reason", "fallback"}]`），所有 fallback 都寫入；`Module3OutputSummaryNode`／報告與 GUI 顯示「本次有哪些結果是降級值」。目前只有 7 處用到 `ai_model_status` 類欄位，覆蓋不足。
+- **已處理（本分支，2026-12-11）：** 新增 `Blackboard.record_degradation(node, reason, fallback)`，寫入 `node_degradations`；`pipeline.py` 報告輸出此欄位，`cli.py` 診斷列出「哪些結果是替代值」。已接上的退回點：basic_pitch、CREPE、Whisper、樂器進出（分軌失敗／無音訊／整段失敗→全部在場）、段落（分群失敗或長曲無音訊→固定比例）、轉調偵測、主旋律量化（非 OK）、CLAP（未安裝→頻譜啟發式）。其餘約 100 處 `except Exception` 尚未逐一接上，之後改到哪個節點就順手補。
 
 ### 5.3 重複解碼音訊、快取機制未被使用
 

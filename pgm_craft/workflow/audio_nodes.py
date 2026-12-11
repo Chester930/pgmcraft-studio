@@ -1283,6 +1283,7 @@ class BasicPitchNode(BaseNode):
             print(f"[BT Node: {self.name}] basic_pitch not available ({exc}). Using fallback melody guide.")
             self._write_fallback_melody_midi(beats, midi_path)
             ai_status["basic_pitch"] = f"FALLBACK_DSP ({exc})"
+            blackboard.record_degradation(self.name, f"basic_pitch unavailable: {exc}", "fallback_melody_guide")
 
         blackboard.set_val("ai_model_status", ai_status)
         blackboard.set_val("melody_lead_midi", midi_path)
@@ -1348,7 +1349,11 @@ class SectionStructureNode(BaseNode):
             sections = self._audio_sections(blackboard, measure_map)
         except Exception as exc:
             print(f"[BT Node: {self.name}] Audio-based segmentation failed ({exc}); using fixed-ratio fallback.")
+            blackboard.record_degradation(self.name, f"audio segmentation failed: {exc}", "fixed_ratio_sections")
             sections = []
+        else:
+            if not sections and total_measures >= self.MIN_BARS_FOR_AUDIO:
+                blackboard.record_degradation(self.name, "no audio available for segmentation", "fixed_ratio_sections")
 
         if sections:
             pass
@@ -1464,6 +1469,7 @@ class CREPEPitchNode(BaseNode):
             print(f"[BT Node: {self.name}] CREPE unavailable ({exc}). Using Librosa pyin fallback.")
             pitch_data = self._fallback_pitch_tracking(vocal_input, blackboard)
             ai_status["crepe_pitch"] = f"FALLBACK_DSP ({exc})"
+            blackboard.record_degradation(self.name, f"CREPE unavailable: {exc}", "librosa_pyin")
 
         blackboard.set_val("ai_model_status", ai_status)
         with open(json_path, "w", encoding="utf-8") as f:
@@ -1559,6 +1565,7 @@ class PodcastSpeechNode(BaseNode):
             print(f"[BT Node: {self.name}] Whisper unavailable ({exc}). Using speech energy fallback.")
             transcript_list = self._fallback_speech_segmentation(audio_path, blackboard)
             ai_status["whisper_speech"] = f"FALLBACK_SPEECH_ENERGY ({exc})"
+            blackboard.record_degradation(self.name, f"Whisper unavailable: {exc}", "speech_energy_segmentation")
 
         blackboard.set_val("ai_model_status", ai_status)
 
@@ -1673,6 +1680,7 @@ class InstrumentPresenceNode(BaseNode):
             stem_result = self._stem_based(blackboard, measure_map)
         except Exception as exc:
             print(f"[BT Node: {self.name}] Stem-based presence failed ({exc}); falling back to mix analysis.")
+            blackboard.record_degradation(self.name, f"stem-based presence failed: {exc}", "mix_band_energy")
             stem_result = None
         if stem_result is not None:
             return self._export_stem_based(blackboard, measure_map, stem_result)
@@ -1708,6 +1716,7 @@ class InstrumentPresenceNode(BaseNode):
                         rms, bass_e, vocal_e, drums_e = 0.0, 0.0, 0.0, 0.0
                 else:
                     rms, bass_e, vocal_e, drums_e = 0.1, 0.1, 0.1, 0.1
+                    blackboard.record_degradation(self.name, "no audio available", "constant_presence_values")
 
                 matrix.append({
                     "measure": m_num,
@@ -1721,6 +1730,7 @@ class InstrumentPresenceNode(BaseNode):
 
         except Exception as exc:
             print(f"[BT Node: {self.name}] Error analyzing instrument presence ({exc}). Using default matrix.")
+            blackboard.record_degradation(self.name, f"presence analysis error: {exc}", "all_instruments_present")
             matrix = [
                 {"measure": m.get("measure", idx+1), "start_time": m.get("start_time", 0.0), "end_time": m.get("end_time", 2.0),
                  "bass_present": True, "drums_present": True, "vocal_present": True, "energy_rms": 0.1}
@@ -1829,6 +1839,8 @@ class HybridPitchNode(BaseNode):
             print(f"[BT Node: {self.name}] Error writing quantized MIDI ({exc}).")
             status = f"WRITE_ERROR ({exc})"
 
+        if status != "OK":
+            blackboard.record_degradation(self.name, status, "empty_midi")
         blackboard.set_val("vocal_lead_quantized_midi", midi_path)
         blackboard.set_val("vocal_lead_quantized_status", status)
         blackboard.set_val("vocal_lead_notes", notes)

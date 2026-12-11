@@ -529,6 +529,7 @@ class KeyChangeNode(BaseNode):
             print(f"[{self.name}] 🎼 調性路徑：{' → '.join(c['key'] + '@m' + str(c['measure']) for c in changes)}")
         except Exception as e:
             print(f"[{self.name} Warning] 轉調偵測異常: {e}")
+            blackboard.record_degradation(self.name, f"key tracking failed: {e}", "no_key_changes")
             blackboard.set_val("key_changes", [])
         return NodeStatus.SUCCESS
 

@@ -42,6 +42,17 @@ class Blackboard(dict):
         entry["index"] = len(trace)
         trace.append(entry)
 
+    def record_degradation(self, node: str, reason: str, fallback: str):
+        """記錄一次「出錯或缺資料後改用預設值／替代方法」。
+
+        節點仍可回傳 SUCCESS，但結果可信度較低；彙整於 `node_degradations`，報告與 CLI 會列出。
+        同一節點同一 fallback 只記一次（保留第一次的 reason）。
+        """
+        items = self.setdefault("node_degradations", [])
+        if any(d["node"] == node and d["fallback"] == fallback for d in items):
+            return
+        items.append({"node": node, "reason": str(reason)[:300], "fallback": fallback})
+
     def append_contract_validation(self, entry):
         validations = self.setdefault("contract_validation", [])
         entry["index"] = len(validations)

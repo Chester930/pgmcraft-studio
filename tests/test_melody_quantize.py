@@ -90,3 +90,27 @@ def test_clap_probe_reports_heuristic_method_without_laion_clap(monkeypatch):
     monkeypatch.setattr(PeelCoreTrioStemSeparator, "spectral_presence_heuristic", lambda self, a: 0.4)
     assert eng.probe_clap_semantic_similarity("x.wav") == 0.4
     assert eng.last_probe_method == "spectral_heuristic"
+
+
+def test_record_degradation_dedupes_and_hybrid_reports():
+    bb = Blackboard()
+    bb.record_degradation("N", "r1", "f")
+    bb.record_degradation("N", "r2", "f")
+    bb.record_degradation("N", "r3", "g")
+    assert [(d["reason"], d["fallback"]) for d in bb["node_degradations"]] == [("r1", "f"), ("r3", "g")]
+    with tempfile.TemporaryDirectory() as d:
+        bb2 = Blackboard()
+        bb2.set_val("audio_path", os.path.join(d, "x.wav"))
+        bb2.set_val("output_dir", d)
+        bb2.set_val("beats", np.array([0.0, 0.5, 1.0]))
+        HybridPitchNode().run(bb2)
+        assert bb2["node_degradations"] == [
+            {"node": "HybridPitchNode", "reason": "NO_PITCH_CONTOUR", "fallback": "empty_midi"}]
+
+
+def test_cli_prints_degradations(capsys):
+    from pgm_craft.cli import print_cli_diagnostics
+    print_cli_diagnostics({"workflow_trace": [], "node_degradations": [
+        {"node": "CREPEPitchNode", "reason": "CREPE unavailable", "fallback": "librosa_pyin"}]})
+    out = capsys.readouterr().out
+    assert "CREPEPitchNode" in out and "librosa_pyin" in out

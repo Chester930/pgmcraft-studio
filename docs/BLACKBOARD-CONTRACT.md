@@ -196,6 +196,7 @@
 | `sections` | `list[dict]` | `SectionStructureNode` | 樂曲段落分析；`source` 為 `allin1`（功能標籤）／`laplacian`（A1、B1 相像段落，另含 `cluster`、`end_time`）／無此欄位＝固定比例 fallback |
 | `vocal_lead_quantized_status` | `str` | `HybridPitchNode` | `OK`／`NO_PITCH_CONTOUR`／`NO_BEATS`／`NO_VOICED_NOTES`／`WRITE_ERROR (...)` |
 | `vocal_lead_notes` | `list[dict]` | `HybridPitchNode` | 量化後音符 `{"cell_start","cell_end","start_time","end_time","midi"}`，cell＝拍 × 4 |
+| `node_degradations` | `list[dict]` | 任何節點（`Blackboard.record_degradation`） | `{"node","reason","fallback"}`；節點仍回 SUCCESS 但結果為替代值；報告同名欄位、CLI 診斷會列出 |
 | `clap_probe_method` | `str` | `CLAPSemanticProbeConditionNode` | `laion_clap`（真正 CLAP）或 `spectral_heuristic`（未安裝時的頻譜啟發式，與文字描述無關） |
 | `key_changes` | `list[dict]` | `KeyChangeNode` | 候選轉調點 `{"bar", "measure", "time", "key", "source": "candidate"}`；第一筆為起始調號（以大調主音表示） |
 | `sections_json` | `str` | `SectionStructureNode` | 樂曲段落結構 JSON 檔路徑 |

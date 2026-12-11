@@ -1015,6 +1015,7 @@ class CLAPSemanticProbeConditionNode(BaseNode):
         blackboard.set_val("clap_probe_method", method)
         if method == "spectral_heuristic":
             print("[CLAPSemanticProbe] laion_clap 未安裝：本次分數為頻譜啟發式，非 CLAP 語意相似度。")
+            blackboard.record_degradation(self.name, "laion_clap not installed", "spectral_presence_heuristic")
 
         if sim >= self.min_similarity:
             print(f"[CLAPSemanticProbe] Passed (sim={sim:.2f} >= {self.min_similarity}) -> PASS")

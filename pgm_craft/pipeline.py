@@ -209,6 +209,7 @@ class PGMCraftEngine:
             "workflow_status": workflow_status,
             "workflow_trace": workflow_trace,
             "ai_model_status": blackboard.get_val("ai_model_status", {}),
+            "node_degradations": blackboard.get_val("node_degradations", []),
             "measure_map_status": measure_map_status,
             "measure_map_warnings": measure_map_warnings,
             "measure_map": measure_map,
