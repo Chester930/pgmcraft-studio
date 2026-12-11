@@ -121,3 +121,75 @@ def evaluate_against_golden(golden_path: str, estimate: dict) -> dict:
     if gold.get("instrument_events") and estimate.get("instrument_events"):
         out["instrument_events"] = eval_instrument_events(gold["instrument_events"], estimate["instrument_events"])
     return out
+
+
+# ── 從使用者修改過的樂團譜 CSV 建立真值 ──────────────────────────────────────
+# CSV 一列一小節（樂團譜草稿 tool/golden/{id}.csv），欄位：小節、時間、段落、級數、調性、樂器進出。
+# 級數與調性以「樂團調」記（與樂團譜一致）；shift＝樂團調 − 原曲調（半音）。真值一律換回原曲音高，
+# 才能與分析原曲音檔的結果比對。
+
+_DEGREE_PC = {"1": 0, "2b": 1, "b2": 1, "2": 2, "3b": 3, "b3": 3, "3": 4, "4": 5, "4#": 6, "#4": 6,
+              "5b": 6, "b5": 6, "5": 7, "5#": 8, "#5": 8, "6b": 8, "b6": 8, "6": 9, "7b": 10, "b7": 10, "7": 11}
+_PC_NAME = ["C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B"]
+
+
+def degree_to_chord(token: str, tonic_pc: int) -> str:
+    """樂團譜級數（`1`、`6m`、`4#`、`7b`、`N`）＋主音音高 → 和弦名（`F`、`Dm`、`N`）。
+
+    結尾的 `?` 表示使用者不確定，計算時忽略（仍以該和弦為答案）。
+    """
+    t = token.strip().rstrip("?？").strip()
+    if not t or t.upper() in ("N", "X", "N.C."):
+        return "N"
+    minor = t.endswith("m")
+    core = t[:-1] if minor else t
+    if core not in _DEGREE_PC:
+        raise ValueError(f"無法辨識的級數：{token!r}")
+    return _PC_NAME[(tonic_pc + _DEGREE_PC[core]) % 12] + ("m" if minor else "")
+
+
+def golden_from_csv(csv_path: str, shift: int = 0, end_time: Optional[float] = None) -> dict:
+    """讀樂團譜 CSV（UTF-8，可含 BOM）→ 真值 dict（格式見模組說明）。小節索引為 0 起算。"""
+    import csv
+    with open(csv_path, encoding="utf-8-sig", newline="") as f:
+        rows = list(csv.DictReader(f))
+    if not rows:
+        raise ValueError(f"{csv_path} 沒有資料列")
+    times = [float(r["時間"]) for r in rows]
+    if end_time is None:
+        end_time = times[-1] + (times[-1] - times[0]) / max(len(times) - 1, 1)
+    edges = times + [float(end_time)]
+    sections, chords, key_changes, events = [], [], [], []
+    tonic_band = None
+    for i, r in enumerate(rows):
+        key = (r.get("調性") or "").strip()
+        if key:
+            pc = parse_chord(key)
+            if pc is None:
+                raise ValueError(f"第 {i + 1} 小節調性無法辨識：{key!r}")
+            tonic_band = pc[0]
+            key_changes.append({"bar": i, "key": _PC_NAME[(tonic_band - shift) % 12]})
+        if tonic_band is None:
+            raise ValueError("第 1 小節必須填調性")
+        label = (r.get("段落") or "").strip()
+        if label:
+            sections.append({"start": edges[i], "label": label})
+        toks = (r.get("級數") or "").split()
+        if toks:
+            step = (edges[i + 1] - edges[i]) / len(toks)
+            for j, tok in enumerate(toks):
+                chords.append({"start": edges[i] + j * step, "end": edges[i] + (j + 1) * step,
+                               "chord": degree_to_chord(tok, (tonic_band - shift) % 12)})
+        labs = [x.strip() for x in (r.get("樂器進出") or "").split(";") if x.strip()]
+        if labs:
+            events.append({"bar": i, "labels": labs})
+    # 合併相鄰同和弦，避免把「同一和弦延續」算成多個段
+    merged = []
+    for c in chords:
+        if merged and merged[-1]["chord"] == c["chord"] and abs(merged[-1]["end"] - c["start"]) < 1e-6:
+            merged[-1]["end"] = c["end"]
+        else:
+            merged.append(dict(c))
+    return {"end_time": float(end_time), "sections": sections, "chords": merged,
+            "key_changes": key_changes, "instrument_events": events}
+

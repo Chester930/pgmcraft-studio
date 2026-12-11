@@ -112,3 +112,51 @@ def test_section_structure_handles_stereo_blackboard_audio():
     assert SectionStructureNode().run(bb) == NodeStatus.SUCCESS
     assert bb["sections"][0].get("source") == "laplacian"
     assert not bb.get("node_degradations")
+
+
+def _write_csv(path, rows):
+    import csv
+    with open(path, "w", encoding="utf-8-sig", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=["小節", "時間", "段落", "級數", "調性", "樂器進出"])
+        w.writeheader()
+        w.writerows(rows)
+
+
+def test_degree_to_chord():
+    from pgm_craft.band_chart_eval import degree_to_chord
+    assert degree_to_chord("1", 5) == "F"
+    assert degree_to_chord("6m", 5) == "Dm"
+    assert degree_to_chord("7b", 5) == "Eb"
+    assert degree_to_chord("4#", 0) == "Gb"
+    assert degree_to_chord("N", 0) == "N"
+    assert degree_to_chord("6m?", 5) == "Dm"   # 結尾 ? 表示不確定，忽略
+
+
+def test_golden_from_csv_transposes_back_to_recording_pitch():
+    """樂團調 Eb、shift=-2（原曲 F）：級數 1 → 原曲 F；一小節兩和弦各佔半小節；轉調與事件為 0 起算小節。"""
+    from pgm_craft.band_chart_eval import golden_from_csv
+    rows = [
+        {"小節": 1, "時間": 0.0, "段落": "In", "級數": "1", "調性": "Eb", "樂器進出": "Pn in"},
+        {"小節": 2, "時間": 2.0, "段落": "", "級數": "1 4", "調性": "", "樂器進出": ""},
+        {"小節": 3, "時間": 4.0, "段落": "A1", "級數": "6m", "調性": "", "樂器進出": "Vo in; Dr in"},
+        {"小節": 4, "時間": 6.0, "段落": "", "級數": "1", "調性": "C", "樂器進出": ""},
+    ]
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "g.csv")
+        _write_csv(p, rows)
+        g = golden_from_csv(p, shift=-2, end_time=8.0)
+    assert [(c["start"], c["end"], c["chord"]) for c in g["chords"]] == [
+        (0.0, 3.0, "F"), (3.0, 4.0, "Bb"), (4.0, 6.0, "Dm"), (6.0, 8.0, "D")]
+    assert g["sections"] == [{"start": 0.0, "label": "In"}, {"start": 4.0, "label": "A1"}]
+    assert g["key_changes"] == [{"bar": 0, "key": "F"}, {"bar": 3, "key": "D"}]
+    assert g["instrument_events"] == [{"bar": 0, "labels": ["Pn in"]}, {"bar": 2, "labels": ["Vo in", "Dr in"]}]
+
+
+def test_golden_from_csv_requires_first_key():
+    import pytest
+    from pgm_craft.band_chart_eval import golden_from_csv
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "g.csv")
+        _write_csv(p, [{"小節": 1, "時間": 0.0, "段落": "", "級數": "1", "調性": "", "樂器進出": ""}])
+        with pytest.raises(ValueError):
+            golden_from_csv(p)
