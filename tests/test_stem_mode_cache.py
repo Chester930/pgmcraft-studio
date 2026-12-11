@@ -79,3 +79,26 @@ def test_fast_mode_drums_step_reuses_vocal_step_stems(monkeypatch):
         ref = sf.read(os.path.join(cdir, "drums.wav"))[0]
         assert np.allclose(sf.read(drums)[0], ref)
         assert np.allclose(sf.read(bass)[0], sf.read(os.path.join(cdir, "bass.wav"))[0])
+
+
+def test_fast_mode_nodes_reuse_stems_after_vocals_node_moves_instrumental(monkeypatch):
+    """實際節點：SeparateVocalsNode 會把 instrumental 搬到 stems/ 根目錄；鼓、貝斯節點仍須命中同一份分軌。"""
+    from pgm_craft.workflow.nodes import Blackboard, NodeStatus
+    from pgm_craft.workflow.stem_separation_bt import SeparateBassNode, SeparateDrumsNode, SeparateVocalsNode
+    monkeypatch.setenv("PGM_STEM_MODE", "fast")
+    monkeypatch.setattr(sep_mod, "_SHARED_DEMUCS_CACHE", {})
+    monkeypatch.setattr(sep_mod, "_DERIVED_FROM", {})
+    with tempfile.TemporaryDirectory() as d:
+        monkeypatch.setenv("PGM_STEM_CACHE_DIR", os.path.join(d, "cache"))
+        mix = _wav(os.path.join(d, "mix.wav"))
+        cdir = sep_mod._stem_cache_dir(mix, "htdemucs")
+        os.makedirs(cdir)
+        for i, k in enumerate(["vocals", "drums", "bass", "other"]):
+            _wav(os.path.join(cdir, f"{k}.wav"), i + 1)
+        bb = Blackboard()
+        bb.set_val("audio_path", mix)
+        bb.set_val("stems_dir", os.path.join(d, "stems"))
+        for node in (SeparateVocalsNode(), SeparateDrumsNode(), SeparateBassNode()):
+            assert node.run(bb) == NodeStatus.SUCCESS
+        assert np.allclose(sf.read(bb["stems"]["drums"])[0], sf.read(os.path.join(cdir, "drums.wav"))[0])
+        assert np.allclose(sf.read(bb["stems"]["bass"])[0], sf.read(os.path.join(cdir, "bass.wav"))[0])

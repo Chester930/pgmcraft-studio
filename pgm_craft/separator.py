@@ -49,6 +49,13 @@ def _register_derived(residual_path: str, source_path: str) -> None:
     _DERIVED_FROM[os.path.abspath(residual_path)] = os.path.abspath(source_path)
 
 
+def alias_derived(new_path: str, old_path: str) -> None:
+    """節點把殘餘混音搬移／複製到新路徑時呼叫，讓 fast 模式的追溯紀錄跟著新路徑。"""
+    old = os.path.abspath(old_path)
+    if old in _DERIVED_FROM:
+        _DERIVED_FROM[os.path.abspath(new_path)] = _DERIVED_FROM[old]
+
+
 def _file_sha1(path: str) -> str:
     import hashlib
     h = hashlib.sha1()

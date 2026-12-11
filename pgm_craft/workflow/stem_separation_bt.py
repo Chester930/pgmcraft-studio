@@ -227,8 +227,11 @@ class SeparateVocalsNode(BaseNode):
 
             if os.path.exists(raw_inst):
                 import shutil
+                from pgm_craft.separator import alias_derived
                 shutil.copyfile(raw_inst, no_vocals_path)
+                alias_derived(no_vocals_path, raw_inst)
                 if raw_inst != inst_path:
+                    alias_derived(inst_path, raw_inst)
                     shutil.move(raw_inst, inst_path)
 
             blackboard.set_val("vocals_path", vocal_path)
