@@ -13,6 +13,69 @@ from pgm_craft.determinism import reseed_for_inference
 from pgm_craft.audio_io import load_audio as _load_audio
 from pgm_craft.degradations import report as _report_degradation
 
+# ── 分軌模式與跨節點／跨執行的快取（2026-12-11）────────────────────────────
+# PGM_STEM_MODE=fast（預設）：4 軌用 htdemucs，整首只分一次；鼓、貝斯步驟若收到前一步合成的
+#   殘餘混音（instrumental / no_drums），直接沿用原始輸入的分軌結果。
+# PGM_STEM_MODE=quality：4 軌用 htdemucs_ft（4 模型組合），逐層剝離（每步重新分離），原本的行為。
+# CPU 實測 30 秒片段：htdemucs 44.5 s、htdemucs_ft 312.8 s。
+# 磁碟快取：依檔案內容 SHA-1 與模型名存於 PGM_STEM_CACHE_DIR（預設 cache/stems），
+#   PGM_STEM_CACHE=0 停用。
+_DERIVED_FROM: dict = {}      # 由分軌合成的殘餘混音絕對路徑 → 原始輸入絕對路徑
+_SHARED_DEMUCS_CACHE: dict = {}  # (原始絕對路徑, 檔案大小, 模型名) → {stem: wav 路徑}
+
+
+def stem_mode() -> str:
+    m = os.environ.get("PGM_STEM_MODE", "fast").strip().lower()
+    return "quality" if m == "quality" else "fast"
+
+
+def four_stem_model() -> str:
+    return "htdemucs_ft" if stem_mode() == "quality" else "htdemucs"
+
+
+def _resolve_source(audio_path: str) -> str:
+    """fast 模式下，把殘餘混音追溯回最初被分離的原始輸入。"""
+    p = os.path.abspath(audio_path)
+    if stem_mode() != "fast":
+        return audio_path
+    seen = set()
+    while p in _DERIVED_FROM and p not in seen:
+        seen.add(p)
+        p = _DERIVED_FROM[p]
+    return p
+
+
+def _register_derived(residual_path: str, source_path: str) -> None:
+    _DERIVED_FROM[os.path.abspath(residual_path)] = os.path.abspath(source_path)
+
+
+def _file_sha1(path: str) -> str:
+    import hashlib
+    h = hashlib.sha1()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _stem_cache_dir(audio_path: str, model_name: str):
+    if os.environ.get("PGM_STEM_CACHE", "1").strip() == "0" or not os.path.exists(audio_path):
+        return None
+    root = os.environ.get("PGM_STEM_CACHE_DIR", os.path.join("cache", "stems"))
+    return os.path.join(root, f"{_file_sha1(audio_path)}_{model_name}")
+
+
+def _copy_stems(paths: dict, output_dir: str) -> dict:
+    """把快取中的分軌複製到本次的輸出資料夾（下游節點預期檔案在自己的資料夾內）。"""
+    os.makedirs(output_dir, exist_ok=True)
+    out = {}
+    for name, src in paths.items():
+        dst = os.path.join(output_dir, f"{name}.wav")
+        if os.path.abspath(src) != os.path.abspath(dst):
+            shutil.copyfile(src, dst)
+        out[name] = dst
+    return out
+
 SOTA_MODEL_REGISTRY = {
     "4stem": {"name": "HTDemucs v4 (4-Stem)", "model_file": "htdemucs_ft", "input_prerequisite": "general_audio"},
     "6stem": {"name": "HTDemucs 6s (6-Stem)", "model_file": "htdemucs_6s", "input_prerequisite": "general_audio"},
@@ -144,6 +207,23 @@ class CascadedStemSeparator:
                 print(f"[Demucs Cache Guard] 🎯 命中 {model_name} 模型推理快取，0 秒立即複用！")
                 return {k: v for k, v in cached_paths.items() if k in target_names}
 
+        shared_key = (abs_path, file_size, model_name)
+        hit = _SHARED_DEMUCS_CACHE.get(shared_key)
+        if hit and all(os.path.exists(p) for p in hit.values()):
+            print(f"[Demucs Cache Guard] 🎯 命中 {model_name} 跨節點快取，直接複用")
+            paths = _copy_stems(hit, output_dir)
+            self._demucs_cache[cache_key] = paths
+            return {k: v for k, v in paths.items() if k in target_names}
+        disk_dir = _stem_cache_dir(audio_path, model_name)
+        if disk_dir and os.path.isdir(disk_dir):
+            cached = {os.path.splitext(f)[0]: os.path.join(disk_dir, f) for f in os.listdir(disk_dir) if f.endswith(".wav")}
+            if cached and set(target_names) <= set(cached):
+                print(f"[Demucs Cache Guard] 💾 命中 {model_name} 磁碟快取：{disk_dir}")
+                _SHARED_DEMUCS_CACHE[shared_key] = cached
+                paths = _copy_stems(cached, output_dir)
+                self._demucs_cache[cache_key] = paths
+                return {k: v for k, v in paths.items() if k in target_names}
+
         from pgm_craft.runtime_flags import ensure_heavy_models_allowed
         ensure_heavy_models_allowed("Demucs")
         import torch, librosa, soundfile as sf, numpy as np
@@ -177,6 +257,14 @@ class CascadedStemSeparator:
             paths[name] = p
 
         self._demucs_cache[cache_key] = paths
+        _SHARED_DEMUCS_CACHE[shared_key] = dict(paths)
+        if disk_dir:
+            try:
+                os.makedirs(disk_dir, exist_ok=True)
+                for name, p in paths.items():
+                    shutil.copyfile(p, os.path.join(disk_dir, f"{name}.wav"))
+            except OSError as e:
+                print(f"[Demucs Cache Guard] 磁碟快取寫入失敗（不影響結果）：{e}")
         return {k: v for k, v in paths.items() if k in target_names}
 
     def separate_general_4stems(self, audio_path, output_dir, enable_enhancement=True):
@@ -188,7 +276,7 @@ class CascadedStemSeparator:
         other_path = os.path.join(output_dir, "other.wav")
 
         try:
-            paths = self._demucs_separate(audio_path, output_dir, "htdemucs_ft",
+            paths = self._demucs_separate(_resolve_source(audio_path), output_dir, four_stem_model(),
                                           {"vocals", "drums", "bass", "other"})
             vocal_path = paths.get("vocals", vocal_path)
             drums_path = paths.get("drums", drums_path)
@@ -235,7 +323,7 @@ class CascadedStemSeparator:
             print(f"[6-Stem Demucs Fallback] {e} — 改用 htdemucs_ft 4-stem 降級")
             _report_degradation("separator.6stem", e, "htdemucs_ft_4stem")
             try:
-                paths = self._demucs_separate(audio_path, output_dir, "htdemucs_ft",
+                paths = self._demucs_separate(_resolve_source(audio_path), output_dir, four_stem_model(),
                                               {"vocals", "drums", "bass", "other"})
                 vocal_path = paths.get("vocals", vocal_path)
                 drums_path = paths.get("drums",  drums_path)
@@ -367,7 +455,7 @@ class CascadedStemSeparator:
         vocal_path = os.path.join(output_dir, "vocals.wav")
         inst_path  = os.path.join(output_dir, "instrumental.wav")
         try:
-            paths = self._demucs_separate(audio_path, output_dir, "htdemucs_ft",
+            paths = self._demucs_separate(_resolve_source(audio_path), output_dir, four_stem_model(),
                                           {"vocals", "bass", "drums", "other"})
             vocal_path = paths.get("vocals", vocal_path)
             # 伴奏 = bass + drums + other 相加
@@ -378,6 +466,7 @@ class CascadedStemSeparator:
                 inst_arr = sum(arrays)
                 sr = sf.read(stems[0])[1]
                 sf.write(inst_path, inst_arr.astype(np.float32), sr)
+                _register_derived(inst_path, _resolve_source(audio_path))
                 print(f"[Demucs Vocals] ✅ 人聲分離完成，伴奏已合成 instrumental.wav")
             else:
                 shutil.copyfile(audio_path, inst_path)
@@ -401,7 +490,7 @@ class CascadedStemSeparator:
         drums_path    = os.path.join(output_dir, "drums.wav")
         no_drums_path = os.path.join(output_dir, "no_drums.wav")
         try:
-            paths = self._demucs_separate(audio_path, output_dir, "htdemucs_ft",
+            paths = self._demucs_separate(_resolve_source(audio_path), output_dir, four_stem_model(),
                                           {"drums", "bass", "other", "vocals"})
             drums_path = paths.get("drums", drums_path)
             # no_drums = bass + other + vocals 合成
@@ -412,7 +501,8 @@ class CascadedStemSeparator:
                 mix = sum(arrays)
                 sr_val = sf.read(paths[residual_keys[0]])[1]
                 sf.write(no_drums_path, mix.astype(np.float32), sr_val)
-                print(f"[Demucs Drums] ✅ 鼓組分離完成 (HTDemucs ft)")
+                _register_derived(no_drums_path, _resolve_source(audio_path))
+                print(f"[Demucs Drums] ✅ 鼓組分離完成 ({four_stem_model()}, {stem_mode()})")
             else:
                 shutil.copyfile(audio_path, no_drums_path)
         except Exception as e:
@@ -435,7 +525,7 @@ class CascadedStemSeparator:
         bass_path  = os.path.join(output_dir, "bass.wav")
         other_path = os.path.join(output_dir, "other.wav")
         try:
-            paths = self._demucs_separate(audio_path, output_dir, "htdemucs_ft",
+            paths = self._demucs_separate(_resolve_source(audio_path), output_dir, four_stem_model(),
                                           {"bass", "drums", "other", "vocals"})
             bass_path = paths.get("bass", bass_path)
             # other = drums + other + vocals 合成
@@ -446,7 +536,8 @@ class CascadedStemSeparator:
                 mix = sum(arrays)
                 sr_val = sf.read(paths[residual_keys[0]])[1]
                 sf.write(other_path, mix.astype(np.float32), sr_val)
-                print(f"[Demucs Bass] ✅ 貝斯分離完成 (HTDemucs ft)")
+                _register_derived(other_path, _resolve_source(audio_path))
+                print(f"[Demucs Bass] ✅ 貝斯分離完成 ({four_stem_model()}, {stem_mode()})")
             else:
                 shutil.copyfile(audio_path, other_path)
         except Exception as e:

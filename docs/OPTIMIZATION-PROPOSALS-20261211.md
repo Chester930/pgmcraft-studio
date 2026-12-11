@@ -213,3 +213,17 @@
 ### 6.4 其他發現（未處理）
 
 - `pgm_craft/music_ai.py` 沒有被任何程式 import；其中 `pitch_estimation_crepe` 回傳寫死的數值、`audio_to_midi_transcription` 用舊版 basic-pitch 呼叫並在失敗時寫出空 MIDI 檔頭。建議刪除或標為範例，避免被誤用。
+
+### 6.5 修正後重跑與分軌模式（2026-12-11）
+
+修正後以同一首歌重跑：流程 SUCCESS，降級只剩 CLAP（未安裝 laion_clap），人聲／鼓／貝斯皆為真正的 Demucs。
+但總耗時 **6720 s**，其中分軌 6329 s：原設計為「逐層剝離」，人聲、鼓、貝斯各對前一步的殘餘混音再跑一次完整
+4 軌 htdemucs_ft（每次 30–37 分鐘），輸入不同所以快取不命中。
+
+CPU 實測 30 秒片段：htdemucs 44.5 s、htdemucs_ft 312.8 s（約 7 倍；Demucs 官方說明 ft 版約慢 4 倍、可能稍好）。
+
+經使用者同意改為：
+- **`PGM_STEM_MODE=fast`（預設）**：4 軌用 htdemucs，整首只分一次；鼓、貝斯步驟收到前一步合成的殘餘混音時，追溯回原始輸入並沿用同一份分軌。推估分軌約 8 分鐘。
+- **`PGM_STEM_MODE=quality`**：原本的 htdemucs_ft 逐層剝離，行為不變。
+- **分軌快取**：跨節點共用記憶體快取，加上依檔案內容 SHA-1＋模型名的磁碟快取（`PGM_STEM_CACHE_DIR`，預設 `cache/stems`；`PGM_STEM_CACHE=0` 停用），同一首歌第二次分析不再分軌。
+- 逐層剝離實際帶來多少品質差異，專案內尚無量測；建立人聲／鼓真值後可用 SDR 比較兩種模式。
