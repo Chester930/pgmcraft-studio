@@ -1344,8 +1344,15 @@ class SectionStructureNode(BaseNode):
 
         total_measures = len(measure_map)
         sections = []
+        try:
+            sections = self._audio_sections(blackboard, measure_map)
+        except Exception as exc:
+            print(f"[BT Node: {self.name}] Audio-based segmentation failed ({exc}); using fixed-ratio fallback.")
+            sections = []
 
-        if total_measures < 4:
+        if sections:
+            pass
+        elif total_measures < 4:
             sections.append({"measure": 1, "name": "Main", "start_time": measure_map[0]["start_time"]})
         else:
             intro_end = max(2, int(total_measures * 0.15))
@@ -1371,6 +1378,49 @@ class SectionStructureNode(BaseNode):
         blackboard.set_val("sections_json", json_path)
         print(f"[BT Node: {self.name}] Segmented track into {len(sections)} sections and exported to {json_path}.")
         return NodeStatus.SUCCESS
+
+
+    MIN_BARS_FOR_AUDIO = 8
+
+    def _audio_sections(self, blackboard: Blackboard, measure_map: list) -> list:
+        """有音訊時的段落分析：All-In-One（若已安裝）→ Laplacian 頻譜分群（librosa）。無音訊回傳 []。
+
+        Laplacian 版在 15 首實歌上，以 All-In-One 邊界為參照 F@3s＝0.536（舊固定比例 0.185）。
+        """
+        if len(measure_map) < self.MIN_BARS_FOR_AUDIO:
+            return []
+        from pgm_craft import band_chart as bc
+        from pgm_craft import structure as st
+        edges = bc.bar_edges_from_measure_map(measure_map)
+        starts = edges[:-1]
+        audio_path = blackboard.get_val("structure_track_path") or blackboard.get_val("audio_path")
+        if audio_path and os.path.exists(str(audio_path)):
+            segs = st.allin1_sections(str(audio_path))
+            if segs:
+                out, count, seen = [], {}, set()
+                for seg in segs:
+                    if seg["label"] in ("start", "end"):
+                        continue
+                    b = int(np.argmin([abs(x - seg["start"]) for x in starts]))
+                    if b in seen:
+                        continue
+                    seen.add(b)
+                    name = seg["label"].capitalize()
+                    count[name] = count.get(name, 0) + 1
+                    out.append({"measure": int(measure_map[b].get("measure", b + 1)),
+                                "name": name if name in ("Intro", "Outro") else f"{name} {count[name]}",
+                                "start_time": float(starts[b]), "source": "allin1"})
+                if out:
+                    return out
+        y, sr = blackboard.get_val("y"), blackboard.get_val("sr", 22050)
+        if y is None and audio_path and os.path.exists(str(audio_path)):
+            y, sr = librosa.load(str(audio_path), sr=22050, mono=True)
+        if y is None:
+            return []
+        segs = st.name_segments(st.laplacian_segments(np.asarray(y, dtype=float), int(sr), edges, k=6, min_bars=4))
+        return [{"measure": int(measure_map[x["bar_start"]].get("measure", x["bar_start"] + 1)),
+                 "name": x["label"], "start_time": float(x["start_time"]), "end_time": float(x["end_time"]),
+                 "cluster": int(x["cluster"]), "source": "laplacian"} for x in segs]
 
 
 class CREPEPitchNode(BaseNode):
