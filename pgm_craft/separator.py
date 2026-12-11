@@ -11,6 +11,7 @@ import shutil
 from pgm_craft.enhancer import AudioEnhancerEngine
 from pgm_craft.determinism import reseed_for_inference
 from pgm_craft.audio_io import load_audio as _load_audio
+from pgm_craft.degradations import report as _report_degradation
 
 SOTA_MODEL_REGISTRY = {
     "4stem": {"name": "HTDemucs v4 (4-Stem)", "model_file": "htdemucs_ft", "input_prerequisite": "general_audio"},
@@ -193,6 +194,7 @@ class CascadedStemSeparator:
             other_path = paths.get("other", other_path)
         except Exception as e:
             print(f"[4-Stem Demucs Fallback] {e} — 改用 HPSS DSP 降級分離")
+            _report_degradation("separator.4stem", e, "hpss_dsp")
             import librosa, soundfile as sf, numpy as np
             y, sr = _load_audio(audio_path, sr=44100, mono=False)
             if y.ndim == 1: y = np.stack([y, y])
@@ -229,6 +231,7 @@ class CascadedStemSeparator:
             other_path  = paths.get("other",   other_path)
         except Exception as e:
             print(f"[6-Stem Demucs Fallback] {e} — 改用 htdemucs_ft 4-stem 降級")
+            _report_degradation("separator.6stem", e, "htdemucs_ft_4stem")
             try:
                 paths = self._demucs_separate(audio_path, output_dir, "htdemucs_ft",
                                               {"vocals", "drums", "bass", "other"})
@@ -240,6 +243,7 @@ class CascadedStemSeparator:
                 other_path = paths.get("other", other_path)
             except Exception as e2:
                 print(f"[6-Stem DSP Fallback] {e2} — 改用 HPSS DSP 最終降級")
+                _report_degradation("separator.6stem", e2, "hpss_dsp")
                 import librosa, soundfile as sf, numpy as np
                 y, sr = _load_audio(audio_path, sr=44100, mono=True)
                 y_harm, y_perc = librosa.effects.hpss(y)
@@ -377,6 +381,7 @@ class CascadedStemSeparator:
                 shutil.copyfile(audio_path, inst_path)
         except Exception as e:
             print(f"[Vocals Demucs Fallback] {e} — 改用 HPSS 諧波分離")
+            _report_degradation("separator.vocals", e, "hpss_harmonic")
             try:
                 import librosa, soundfile as sf, numpy as np
                 y, sr = _load_audio(audio_path, sr=22050, mono=True)
@@ -410,6 +415,7 @@ class CascadedStemSeparator:
                 shutil.copyfile(audio_path, no_drums_path)
         except Exception as e:
             print(f"[Drums Demucs Fallback] {e} — 改用 HPSS 降級分離")
+            _report_degradation("separator.drums", e, "hpss_percussive")
             try:
                 import librosa, soundfile as sf, numpy as np
                 y, sr = _load_audio(audio_path, sr=22050, mono=True)
@@ -443,6 +449,7 @@ class CascadedStemSeparator:
                 shutil.copyfile(audio_path, other_path)
         except Exception as e:
             print(f"[Bass Demucs Fallback] {e} — 改用低通濾波器降級分離")
+            _report_degradation("separator.bass", e, "lowpass_filter")
             try:
                 import librosa, soundfile as sf, numpy as np
                 from scipy.signal import butter, filtfilt
@@ -488,6 +495,7 @@ class CascadedStemSeparator:
                 shutil.copyfile(standardized_input, no_guitar_path)  # Pass 159: target_input 未定義，改為 standardized_input
         except Exception as e:
             print(f"[Guitar Demucs Fallback] {e} — 降級為複製伴奏")
+            _report_degradation("separator.guitar", e, "copy_of_accompaniment")
             shutil.copyfile(standardized_input, guitar_path)     # Pass 159: 同上
             shutil.copyfile(standardized_input, no_guitar_path)  # Pass 159: 同上
         return guitar_path, no_guitar_path
@@ -522,6 +530,7 @@ class CascadedStemSeparator:
                 shutil.copyfile(standardized_input, no_piano_path)
         except Exception as e:
             print(f"[Piano Demucs Fallback] {e} — 降級為複製伴奏")
+            _report_degradation("separator.piano", e, "copy_of_accompaniment")
             shutil.copyfile(standardized_input, piano_path)
             shutil.copyfile(standardized_input, no_piano_path)
         return piano_path, no_piano_path

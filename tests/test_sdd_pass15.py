@@ -54,8 +54,13 @@ class TestAIModelStatusLabeling(unittest.TestCase):
         return bb
 
     def test_basic_pitch_node_records_fallback_status(self):
-        """basic_pitch 未安裝時，ai_model_status["basic_pitch"] 應含 FALLBACK"""
-        with tempfile.TemporaryDirectory() as tmpdir:
+        """basic_pitch 未安裝時，ai_model_status["basic_pitch"] 應含 FALLBACK
+
+        以 sys.modules 遮蔽 basic_pitch 模擬未安裝，不依賴測試環境是否真的裝了它。
+        """
+        from unittest import mock
+        blocked = {"basic_pitch": None, "basic_pitch.inference": None}
+        with tempfile.TemporaryDirectory() as tmpdir, mock.patch.dict("sys.modules", blocked):
             bb = self._make_blackboard(tmpdir)
             BasicPitchNode().run(bb)
             status = bb.get_val("ai_model_status", {})
@@ -63,8 +68,10 @@ class TestAIModelStatusLabeling(unittest.TestCase):
             self.assertIn("FALLBACK", status["basic_pitch"].upper())
 
     def test_crepe_pitch_node_records_fallback_status(self):
-        """crepe 未安裝時，ai_model_status["crepe_pitch"] 應含 FALLBACK"""
-        with tempfile.TemporaryDirectory() as tmpdir:
+        """crepe 與 torchcrepe 都未安裝時，ai_model_status["crepe_pitch"] 應含 FALLBACK（以 sys.modules 模擬未安裝）"""
+        from unittest import mock
+        blocked = {"crepe": None, "torchcrepe": None}
+        with tempfile.TemporaryDirectory() as tmpdir, mock.patch.dict("sys.modules", blocked):
             bb = self._make_blackboard(tmpdir)
             CREPEPitchNode().run(bb)
             status = bb.get_val("ai_model_status", {})

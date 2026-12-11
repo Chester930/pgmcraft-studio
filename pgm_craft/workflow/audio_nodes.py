@@ -1275,8 +1275,12 @@ class BasicPitchNode(BaseNode):
 
         ai_status = blackboard.get_val("ai_model_status", {})
         try:
-            from basic_pitch.inference import predict_and_save
-            predict_and_save([standardized_input], output_dir, save_midi=True, sonify_midi=False, save_model_outputs=False, save_notes=False)
+            # basic-pitch 0.4 起 predict_and_save 必須傳模型路徑，且輸出檔名為 <stem>_basic_pitch.mid；
+            # 改用 predict() 取得 PrettyMIDI 並直接寫到 melody_lead.mid，後續碎音過濾才會作用在正確檔案。
+            from basic_pitch import ICASSP_2022_MODEL_PATH
+            from basic_pitch.inference import predict
+            _, midi_data, _ = predict(standardized_input, ICASSP_2022_MODEL_PATH)
+            midi_data.write(midi_path)
             ai_status["basic_pitch"] = "REAL_MODEL"
             # 對 BasicPitch 導出的 MIDI 進行 Min Note Duration > 80ms 碎音過濾
             self._filter_ghost_notes(midi_path)
@@ -1418,11 +1422,16 @@ class SectionStructureNode(BaseNode):
                                 "start_time": float(starts[b]), "source": "allin1"})
                 if out:
                     return out
-        y, sr = blackboard.get_val("y"), blackboard.get_val("sr", 22050)
-        if y is None and audio_path and os.path.exists(str(audio_path)):
+        # 優先使用結構分軌混音（Vocals+Drums+Other）；否則才用黑板上的全曲 y（可能是立體聲，先轉單聲道）
+        if audio_path and os.path.exists(str(audio_path)):
             y, sr = _load_audio(str(audio_path), sr=22050, mono=True)
-        if y is None:
-            return []
+        else:
+            y, sr = blackboard.get_val("y"), blackboard.get_val("sr", 22050)
+            if y is None:
+                return []
+            y = np.asarray(y, dtype=float)
+            if y.ndim > 1:
+                y = y.mean(axis=0) if y.shape[0] <= 2 else y.mean(axis=1)
         segs = st.name_segments(st.laplacian_segments(np.asarray(y, dtype=float), int(sr), edges, k=6, min_bars=4))
         return [{"measure": int(measure_map[x["bar_start"]].get("measure", x["bar_start"] + 1)),
                  "name": x["label"], "start_time": float(x["start_time"]), "end_time": float(x["end_time"]),
@@ -1455,22 +1464,31 @@ class CREPEPitchNode(BaseNode):
         json_path = os.path.join(output_dir, "pitch_contour.json")
 
         ai_status = blackboard.get_val("ai_model_status", {})
+        # 順序：crepe（TensorFlow，原實作）→ torchcrepe tiny（同一 CREPE 架構的 PyTorch 版，CPU 30 秒人聲約 6 秒）
+        # → librosa pyin（記為降級）。三者都只分析人聲軌 vocal_input，不使用黑板上的全曲混音。
+        pitch_data = None
+        errors = []
         try:
             import crepe  # pyright: ignore[reportMissingImports]
             y, sr = _load_audio(vocal_input, sr=16000, mono=True)
-            # 低通濾波切除 >3.5kHz 極高頻打擊與噴麥雜聲
             y_clean = self._apply_vocal_lowpass(y, sr)
             time_stamps, frequency, confidence, _ = crepe.predict(y_clean, sr, viterbi=True)
-            pitch_data = [
-                {"time": round(float(t), 3), "freq_hz": round(float(f), 2), "confidence": round(float(c), 2)}
-                for t, f, c in zip(time_stamps, frequency, confidence) if c > 0.5
-            ]
+            pitch_data = self._to_contour(time_stamps, frequency, confidence)
             ai_status["crepe_pitch"] = "REAL_MODEL"
         except Exception as exc:
-            print(f"[BT Node: {self.name}] CREPE unavailable ({exc}). Using Librosa pyin fallback.")
+            errors.append(f"crepe: {exc}")
+        if pitch_data is None:
+            try:
+                pitch_data = self._torchcrepe_track(vocal_input)
+                ai_status["crepe_pitch"] = "REAL_MODEL (torchcrepe tiny)"
+            except Exception as exc:
+                errors.append(f"torchcrepe: {exc}")
+        if pitch_data is None:
+            reason = "; ".join(errors)
+            print(f"[BT Node: {self.name}] CREPE unavailable ({reason}). Using Librosa pyin fallback.")
             pitch_data = self._fallback_pitch_tracking(vocal_input, blackboard)
-            ai_status["crepe_pitch"] = f"FALLBACK_DSP ({exc})"
-            blackboard.record_degradation(self.name, f"CREPE unavailable: {exc}", "librosa_pyin")
+            ai_status["crepe_pitch"] = f"FALLBACK_DSP ({reason})"
+            blackboard.record_degradation(self.name, f"CREPE unavailable: {reason}", "librosa_pyin")
 
         blackboard.set_val("ai_model_status", ai_status)
         with open(json_path, "w", encoding="utf-8") as f:
@@ -1493,16 +1511,42 @@ class CREPEPitchNode(BaseNode):
         except Exception:
             return y
 
+    @staticmethod
+    def _to_contour(times, freqs, confs, min_conf: float = 0.5) -> list:
+        return [
+            {"time": round(float(t), 3), "freq_hz": round(float(f), 2), "confidence": round(float(c), 2)}
+            for t, f, c in zip(times, freqs, confs) if c > min_conf and f > 0
+        ]
+
+    def _torchcrepe_track(self, audio_path) -> list:
+        import torch
+        import torchcrepe  # pyright: ignore[reportMissingImports]
+        y, sr = _load_audio(audio_path, sr=16000, mono=True)
+        y_clean = np.asarray(self._apply_vocal_lowpass(y, sr), dtype=np.float32)
+        hop = 160  # 10 ms
+        f0, periodicity = torchcrepe.predict(
+            torch.from_numpy(y_clean)[None], sr, hop, 65.0, 1000.0, "tiny",
+            return_periodicity=True, batch_size=1024, device="cpu")
+        periodicity = torchcrepe.filter.median(periodicity, 3)
+        f0 = f0[0].numpy()
+        conf = periodicity[0].numpy()
+        times = np.arange(len(f0)) * hop / sr
+        return self._to_contour(times, f0, conf)
+
     def _fallback_pitch_tracking(self, audio_path, blackboard):
         try:
-            y = blackboard.get_val("y")
-            sr = blackboard.get_val("sr", 22050)
-            if y is None:
-                y, sr = _load_audio(audio_path, sr=sr, mono=True)
-            elif y.ndim > 1:
-                y = y.mean(axis=0) if y.shape[0] <= 2 else y.mean(axis=1)
-            f0, voiced_flag, _ = librosa.pyin(y, fmin=float(librosa.note_to_hz('C2')), fmax=float(librosa.note_to_hz('C7')), sr=sr)
-            times = librosa.times_like(f0, sr=sr)
+            # 只分析人聲軌（audio_path＝vocal_input）；舊版優先用黑板全曲 y，等於追蹤整首混音且在 44.1k 下極慢
+            if audio_path and os.path.exists(str(audio_path)):
+                y, sr = _load_audio(str(audio_path), sr=22050, mono=True)
+            else:
+                y, sr = blackboard.get_val("y"), blackboard.get_val("sr", 22050)
+                if y is None:
+                    return []
+                y = np.asarray(y, dtype=float)
+                if y.ndim > 1:
+                    y = y.mean(axis=0) if y.shape[0] <= 2 else y.mean(axis=1)
+            f0, voiced_flag, _ = librosa.pyin(y, fmin=65.0, fmax=1000.0, sr=sr, frame_length=2048, hop_length=512)
+            times = librosa.times_like(f0, sr=sr, hop_length=512)
             results = []
             for t, f, v in zip(times, f0, voiced_flag):
                 if v and not np.isnan(f):

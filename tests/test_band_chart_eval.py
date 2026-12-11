@@ -90,3 +90,25 @@ def test_key_change_node_empty_inputs():
     bb.set_val("chord_progression", [])
     assert KeyChangeNode().run(bb) == NodeStatus.SUCCESS
     assert bb["key_changes"] == []
+
+
+def test_section_structure_handles_stereo_blackboard_audio():
+    """實際流程的黑板 y 可能是 (2, N) 立體聲；音訊分群不得因此失敗退回固定比例。"""
+    import numpy as np
+    from pgm_craft.workflow.audio_nodes import SectionStructureNode
+    from pgm_craft.workflow.nodes import Blackboard, NodeStatus
+    sr, bar = 22050, 2.0
+    rng = np.random.default_rng(0)
+    parts = []
+    for k in range(24):                        # A×8、B×8、A×8：兩種音色交替
+        t = np.arange(int(sr * bar)) / sr
+        f = 220.0 if (k // 8) % 2 == 0 else 660.0
+        parts.append(0.3 * np.sin(2 * np.pi * f * t) + 0.01 * rng.standard_normal(len(t)))
+    mono = np.concatenate(parts)
+    bb = Blackboard()
+    bb.set_val("y", np.stack([mono, mono]))
+    bb.set_val("sr", sr)
+    bb.set_val("measure_map", [{"measure": i + 1, "start_time": i * bar, "end_time": (i + 1) * bar} for i in range(24)])
+    assert SectionStructureNode().run(bb) == NodeStatus.SUCCESS
+    assert bb["sections"][0].get("source") == "laplacian"
+    assert not bb.get("node_degradations")
