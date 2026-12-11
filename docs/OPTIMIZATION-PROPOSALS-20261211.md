@@ -134,6 +134,10 @@
 
 > 依 `AGENTS.md`：「未完成真實整合與測試前，應視為 roadmap 或 experimental」。以上兩項目前在預設樹（`builder.py`）中執行，與這條原則衝突。
 
+**已處理（本分支，2026-12-11）：**
+- CLAP：原公式改名 `spectral_presence_heuristic`；`probe_clap_semantic_similarity` 有安裝 `laion_clap` 時改用真正的音訊-文字 embedding 相似度，否則退回啟發式；節點新增輸出 `clap_probe_method`（`laion_clap`／`spectral_heuristic`），並在 log 標示「非 CLAP」。門檻 0.35 尚未依兩種尺度分別校正。
+- `HybridPitchNode`：改為讀 CREPE 的 `pitch_contour`（或 `pitch_contour_json`），依 `refined_beats`／`beats` 每拍 4 格量化（`pgm_craft/melody_quantize.py`）；沒有音高曲線時輸出空 MIDI，並以 `vocal_lead_quantized_status`（`OK`／`NO_PITCH_CONTOUR`／`NO_BEATS`／`NO_VOICED_NOTES`）說明原因，不再產生假音符。尚未以真實歌曲評估量化準確度。
+
 ### 5.2 錯誤被吞掉、輸出看似正常
 
 - `except Exception` 在 6 個主要檔案共 116 處（beat_tracking_bt 28、separator 24、stem_separation_bt 20、audio_nodes 17、audio_quality_bt 16、export_bt 11）。許多分支在失敗後仍回傳 `SUCCESS` 並填入預設值，例如 `InstrumentPresenceNode` 舊路徑失敗時輸出「每小節鼓、貝斯、人聲全部在場」。

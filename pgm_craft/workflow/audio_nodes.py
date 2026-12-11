@@ -1772,46 +1772,67 @@ class InstrumentPresenceNode(BaseNode):
 
 
 class HybridPitchNode(BaseNode):
-    """Dual Pitch Fusion & Outlier Filtering Node producing quantized vocal lead MIDI."""
+    """主唱音高曲線 → 拍格量化旋律 MIDI。
+
+    讀 `CREPEPitchNode` 產出的 `pitch_contour.json`（或 blackboard `pitch_contour`），以 `beats` / `refined_beats`
+    每拍切 4 格量化（`pgm_craft.melody_quantize`）。沒有音高曲線或拍點時輸出空 MIDI 並在
+    `vocal_lead_quantized_status` 標示原因，不產生任何假音符（2026-12-11 之前此節點固定輸出一個 A4）。
+    """
     required_keys = ["audio_path"]
-    optional_keys = ["output_dir", "beats", "y", "sr"]
-    output_keys = ["vocal_lead_quantized_midi"]
+    optional_keys = ["output_dir", "beats", "refined_beats", "pitch_contour_json", "pitch_contour", "y", "sr"]
+    output_keys = ["vocal_lead_quantized_midi", "vocal_lead_quantized_status", "vocal_lead_notes"]
+
+    SUBDIVISIONS = 4
 
     def __init__(self):
         super().__init__("HybridPitchNode")
 
+    def _contour(self, blackboard: Blackboard) -> list:
+        contour = blackboard.get_val("pitch_contour")
+        if contour:
+            return list(contour)
+        path = blackboard.get_val("pitch_contour_json")
+        if path and os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as f:
+                return json.load(f).get("pitch_contour", [])
+        return []
+
     def execute(self, blackboard: Blackboard) -> NodeStatus:
-        audio_path = blackboard.get_val("audio_path")
+        from pgm_craft.band_chart import mean_interval_bpm
+        from pgm_craft.melody_quantize import beat_times_from, quantize_contour, write_quantized_midi
         output_dir = blackboard.get_val("output_dir", "outputs")
         os.makedirs(output_dir, exist_ok=True)
         midi_path = os.path.join(output_dir, "vocal_lead_quantized.mid")
 
+        beats_src = blackboard.get_val("refined_beats")
+        if beats_src is None or len(beats_src) == 0:
+            beats_src = blackboard.get_val("beats")
+        beat_times = beat_times_from(beats_src)
+        contour = []
         try:
-            import mido
-            mid = mido.MidiFile()
-            track = mido.MidiTrack()
-            mid.tracks.append(track)
-            track.append(mido.MetaMessage('track_name', name='Vocal Lead Quantized'))
-
-            beats = blackboard.get_val("beats")
-            if beats is not None and len(beats) > 1:
-                ticks_per_beat = 480
-                mid.ticks_per_beat = ticks_per_beat
-
-                note_midi = 69
-                duration_ticks = 480
-                track.append(mido.Message('note_on', note=note_midi, velocity=90, time=0))
-                track.append(mido.Message('note_off', note=note_midi, velocity=0, time=duration_ticks))
-            else:
-                track.append(mido.Message('note_on', note=60, velocity=80, time=0))
-                track.append(mido.Message('note_off', note=60, velocity=0, time=480))
-
-            mid.save(midi_path)
+            contour = self._contour(blackboard)
         except Exception as exc:
-            print(f"[BT Node: {self.name}] Error synthesizing hybrid MIDI ({exc}).")
+            print(f"[BT Node: {self.name}] Cannot read pitch contour ({exc}).")
+
+        if len(beat_times) < 2:
+            status, notes = "NO_BEATS", []
+        elif not contour:
+            status, notes = "NO_PITCH_CONTOUR", []
+        else:
+            notes = quantize_contour(contour, beat_times, subdivisions=self.SUBDIVISIONS)
+            status = "OK" if notes else "NO_VOICED_NOTES"
+
+        try:
+            write_quantized_midi(notes, midi_path, mean_interval_bpm(beat_times) if len(beat_times) > 1 else 120.0,
+                                 subdivisions=self.SUBDIVISIONS)
+        except Exception as exc:
+            print(f"[BT Node: {self.name}] Error writing quantized MIDI ({exc}).")
+            status = f"WRITE_ERROR ({exc})"
 
         blackboard.set_val("vocal_lead_quantized_midi", midi_path)
-        print(f"[BT Node: {self.name}] Exported quantized vocal lead MIDI to {midi_path}.")
+        blackboard.set_val("vocal_lead_quantized_status", status)
+        blackboard.set_val("vocal_lead_notes", notes)
+        print(f"[BT Node: {self.name}] Quantized vocal lead: {len(notes)} notes ({status}) -> {midi_path}.")
         return NodeStatus.SUCCESS
 
 

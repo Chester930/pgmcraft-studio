@@ -194,6 +194,9 @@
 | `section_instrument_summary` | `list[dict]` | `InstrumentPresenceNode` | 每段落的小節範圍、在場樂器與段內進出；需要 `sections` |
 | `stem_sublabel_scores` | `dict` | caller / optional classifier（例如 PANNs） | `{"other": {"Str": [...], "Org": [...]}, "piano": {"EP": [...]}}` 逐小節分數，供 other / piano 軌細分 |
 | `sections` | `list[dict]` | `SectionStructureNode` | 樂曲段落分析；`source` 為 `allin1`（功能標籤）／`laplacian`（A1、B1 相像段落，另含 `cluster`、`end_time`）／無此欄位＝固定比例 fallback |
+| `vocal_lead_quantized_status` | `str` | `HybridPitchNode` | `OK`／`NO_PITCH_CONTOUR`／`NO_BEATS`／`NO_VOICED_NOTES`／`WRITE_ERROR (...)` |
+| `vocal_lead_notes` | `list[dict]` | `HybridPitchNode` | 量化後音符 `{"cell_start","cell_end","start_time","end_time","midi"}`，cell＝拍 × 4 |
+| `clap_probe_method` | `str` | `CLAPSemanticProbeConditionNode` | `laion_clap`（真正 CLAP）或 `spectral_heuristic`（未安裝時的頻譜啟發式，與文字描述無關） |
 | `key_changes` | `list[dict]` | `KeyChangeNode` | 候選轉調點 `{"bar", "measure", "time", "key", "source": "candidate"}`；第一筆為起始調號（以大調主音表示） |
 | `sections_json` | `str` | `SectionStructureNode` | 樂曲段落結構 JSON 檔路徑 |
 | `measure_map_json` | `str` | `MeasureMapNode` | 獨立小節地圖 JSON 檔路徑 |

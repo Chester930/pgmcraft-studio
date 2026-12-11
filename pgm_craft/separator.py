@@ -987,25 +987,59 @@ class PeelCoreTrioStemSeparator(CascadedStemSeparator):
         extracted_results["final_residual"] = current_residual
         return extracted_results
 
-    def probe_clap_semantic_similarity(self, audio_path, prompts=None):
-        """CLAP 語意相似度探測 (預設對應 Tier-3 prompts)"""
-        import numpy as np, librosa
-        if prompts is None:
-            prompts = ["synth pads", "brass section", "saxophone", "accordion"]
+    last_probe_method = "none"
 
+    def spectral_presence_heuristic(self, audio_path):
+        """頻譜存在度啟發式（**不是 CLAP**，不看任何文字描述）：能量 × 0.15 + (1 − 頻譜平坦度) × 0.3，截到 0–1。"""
+        import numpy as np, librosa
         try:
             y, sr = librosa.load(audio_path, sr=22050, mono=True, duration=15.0)
             if len(y) == 0:
                 return 0.0
-            # 模擬 CLAP 語意相似度計算：綜合高階頻譜特徵與能量
             stft = np.abs(librosa.stft(y))
             spectral_flatness = float(np.mean(librosa.feature.spectral_flatness(y=y)))
             energy = float(np.mean(stft))
-            sim = min(1.0, max(0.0, energy * 0.15 + (1.0 - spectral_flatness) * 0.3))
-            return sim
+            return min(1.0, max(0.0, energy * 0.15 + (1.0 - spectral_flatness) * 0.3))
         except Exception as e:
-            print(f"[CLAPProbe Warning] {e}")
+            print(f"[SpectralPresence Warning] {e}")
             return 0.0
+
+    def _laion_clap_similarity(self, audio_path, prompts):
+        """若安裝 laion_clap，回傳音訊與各文字描述 embedding 的最大 cosine 相似度；否則 None。"""
+        try:
+            import laion_clap  # pyright: ignore[reportMissingImports]
+            import numpy as np
+        except Exception:
+            return None
+        try:
+            if getattr(self, "_clap_model", None) is None:
+                model = laion_clap.CLAP_Module(enable_fusion=False)
+                model.load_ckpt()
+                self._clap_model = model
+            a = self._clap_model.get_audio_embedding_from_filelist(x=[audio_path], use_tensor=False)[0]
+            t = self._clap_model.get_text_embedding(list(prompts), use_tensor=False)
+            a = a / (np.linalg.norm(a) + 1e-9)
+            t = t / (np.linalg.norm(t, axis=1, keepdims=True) + 1e-9)
+            return float(np.max(t @ a))
+        except Exception as e:
+            print(f"[CLAPProbe Warning] laion_clap failed ({e}); falling back to spectral heuristic.")
+            return None
+
+    def probe_clap_semantic_similarity(self, audio_path, prompts=None):
+        """殘音軌與 Tier-3 樂器描述的相似度。
+
+        有安裝 laion_clap 時為真正的 CLAP（音訊-文字 embedding cosine，`last_probe_method="laion_clap"`）；
+        否則退回 `spectral_presence_heuristic`（`last_probe_method="spectral_heuristic"`，與文字描述無關）。
+        注意：兩種分數尺度不同，門檻需以真值另外校正。
+        """
+        if prompts is None:
+            prompts = ["synth pads", "brass section", "saxophone", "accordion"]
+        sim = self._laion_clap_similarity(audio_path, prompts)
+        if sim is not None:
+            self.last_probe_method = "laion_clap"
+            return sim
+        self.last_probe_method = "spectral_heuristic"
+        return self.spectral_presence_heuristic(audio_path)
 
     def check_formant_distortion(self, orig_path, residual_path):
         """計算減算前後殘音軌之 Formant 變形與頻譜破壞率 (0.0 ~ 1.0)"""

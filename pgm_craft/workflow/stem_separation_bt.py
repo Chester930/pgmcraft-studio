@@ -996,7 +996,7 @@ class CLAPSemanticProbeConditionNode(BaseNode):
     """【CLAP 語意門閥】：比對殘音軌與 Tier-3 樂器 Prompts 相似度 (門檻 0.35)。"""
     required_keys = ["stems_dir"]
     optional_keys = ["tier2_residual_path", "instrumental_path"]
-    output_keys = ["clap_similarity_score"]
+    output_keys = ["clap_similarity_score", "clap_probe_method"]
 
     def __init__(self, separator: CascadedStemSeparator = None, min_similarity: float = 0.35):
         super().__init__("CLAPSemanticProbeConditionNode")
@@ -1010,7 +1010,11 @@ class CLAPSemanticProbeConditionNode(BaseNode):
             return NodeStatus.FAILURE
 
         sim = self.peel_engine.probe_clap_semantic_similarity(res_in)
+        method = getattr(self.peel_engine, "last_probe_method", "unknown")
         blackboard.set_val("clap_similarity_score", sim)
+        blackboard.set_val("clap_probe_method", method)
+        if method == "spectral_heuristic":
+            print("[CLAPSemanticProbe] laion_clap 未安裝：本次分數為頻譜啟發式，非 CLAP 語意相似度。")
 
         if sim >= self.min_similarity:
             print(f"[CLAPSemanticProbe] Passed (sim={sim:.2f} >= {self.min_similarity}) -> PASS")
