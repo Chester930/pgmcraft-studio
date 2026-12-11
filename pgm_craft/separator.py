@@ -144,6 +144,8 @@ class CascadedStemSeparator:
                 print(f"[Demucs Cache Guard] 🎯 命中 {model_name} 模型推理快取，0 秒立即複用！")
                 return {k: v for k, v in cached_paths.items() if k in target_names}
 
+        from pgm_craft.runtime_flags import ensure_heavy_models_allowed
+        ensure_heavy_models_allowed("Demucs")
         import torch, librosa, soundfile as sf, numpy as np
         from demucs.apply import apply_model
         from demucs.pretrained import get_model

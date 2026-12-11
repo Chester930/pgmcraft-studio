@@ -169,3 +169,47 @@
 3. 5.2 降級紀錄欄位（讓使用者知道哪些結果不可靠）。
 4. 5.3 音訊載入共用與快取（效能）。
 5. 1.3 第二和弦模型、2.x 各項。
+
+---
+
+## 6. 實歌完整流程檢查（第三輪，2026-12-11）
+
+單元測試多用合成音訊或 mock，看不出整條流程的問題。以 `05_haikuo.wav`（約 5 分 17 秒）執行
+`python -m pgm_craft.cli --audio ... --stem --diagnostics`，觀察 `node_degradations` 與各節點耗時。
+
+### 6.1 修正前基準
+
+總耗時 1275 s，可以跑完，但降級紀錄與耗時顯示：
+
+| 問題 | 證據 | 原因 |
+|---|---|---|
+| 音高追蹤佔總時間 78% | `CREPEPitchNode` 983 s | 退回 pyin 時優先拿黑板全曲混音 `y`（44.1 kHz），不是人聲軌；內容錯且慢 |
+| 段落分群退回固定比例 | `width=3 must be at least 1 ...` | 黑板 `y` 為立體聲 (2, N)，分群當單聲道處理（本分支 1.1 引入的錯誤） |
+| basic-pitch 從未真正執行 | `predict_and_save() missing ... 'model_or_model_path'` | basic-pitch 0.4 API 變更；且原寫法的輸出檔名 `<stem>_basic_pitch.mid` 與節點處理的 `melody_lead.mid` 不一致 |
+| 沒有 Demucs 時人聲改用 HPSS，但未記錄 | log 有 `No module named 'demucs'`，降級紀錄沒有 | `separator.py` 不是節點，拿不到黑板 |
+
+### 6.2 已修正（本分支）
+
+- `SectionStructureNode`：優先用結構分軌混音；黑板 `y` 先轉單聲道。新增立體聲輸入測試。
+- `BasicPitchNode`：改用 `predict(audio, ICASSP_2022_MODEL_PATH)` 並寫到 `melody_lead.mid`。實歌人聲軌約 36 s，`REAL_MODEL`。
+- `CREPEPitchNode`：crepe（TensorFlow）→ torchcrepe tiny → pyin；三者都只分析人聲軌。整首人聲 983 s → **41.8 s**，且為真正的 CREPE 模型。
+  30 秒人聲實測：torchcrepe tiny 5.9 s、full 88.8 s（CPU 不採用）、pyin 原設定 16.9 s、pyin 65–1000 Hz hop 512 6.1 s。
+- `pgm_craft/degradations.py`：非節點程式碼的降級暫存；`separator.py` 8 個 Demucs 退回點回報，`pipeline.py` 組報告時併入 `node_degradations`。
+- `pgm_craft/runtime_flags.py`：`PGM_DISABLE_HEAVY_MODELS=1` 時不載入 Demucs、torchcrepe。`tests/conftest.py` 在測試中預設開啟，避免裝了模型的環境測試變慢（裝好後未加開關時，80 項相關測試 818 s）。
+- `tests/test_sdd_pass15.py::test_demucs_separate_uses_cache_on_hit`：之前被當成「環境沒裝 demucs」的既有失敗，實際是測試過時（快取鍵少了 `file_size` 欄位，永遠不命中）。已改為實際格式並通過。
+
+### 6.3 環境（venv）安裝狀態
+
+| 套件 | 狀態 | 備註 |
+|---|---|---|
+| demucs 4.1.0 | 已安裝 | 不改動 torch 2.13 / numpy 2.4 |
+| yt-dlp | 已安裝 | |
+| torchcrepe 0.0.24 | 已安裝（`--no-deps`） | 載入時需 torchaudio |
+| torchaudio 2.11.1 | 已安裝 | 與 torch 2.13 搭配可用（2.9 起幾乎純 Python）；已以 440 Hz 測試音驗證 |
+| crepe（TensorFlow） | 未安裝 | Python 3.13 建置失敗；由 torchcrepe 取代 |
+| laion-clap | 未安裝 | 會把 numpy 降到 1.26，並帶入無法確認來源的相依（`httpx2`、`cwevals` 等）；需要時建議另開環境或容器 |
+| allin1 | 未安裝 | 執行時需 natten 與 madmom，Windows／Python 3.13 無可用版本；需要時建議用容器 |
+
+### 6.4 其他發現（未處理）
+
+- `pgm_craft/music_ai.py` 沒有被任何程式 import；其中 `pitch_estimation_crepe` 回傳寫死的數值、`audio_to_midi_transcription` 用舊版 basic-pitch 呼叫並在失敗時寫出空 MIDI 檔頭。建議刪除或標為範例，避免被誤用。

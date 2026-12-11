@@ -1519,6 +1519,8 @@ class CREPEPitchNode(BaseNode):
         ]
 
     def _torchcrepe_track(self, audio_path) -> list:
+        from pgm_craft.runtime_flags import ensure_heavy_models_allowed
+        ensure_heavy_models_allowed("torchcrepe")
         import torch
         import torchcrepe  # pyright: ignore[reportMissingImports]
         y, sr = _load_audio(audio_path, sr=16000, mono=True)

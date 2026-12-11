@@ -220,7 +220,8 @@ class TestDemucsInferenceCache(unittest.TestCase):
             for p in fake_paths.values():
                 open(p, "w").close()
 
-            cache_key = (os.path.abspath(audio_path), "htdemucs_ft", tmpdir)
+            # 快取鍵須與 _demucs_separate 一致：(絕對路徑, 檔案大小, 模型名, 輸出目錄)
+            cache_key = (os.path.abspath(audio_path), os.path.getsize(audio_path), "htdemucs_ft", tmpdir)
             sep._demucs_cache[cache_key] = fake_paths
 
             # 呼叫真實 _demucs_separate，應命中快取而非觸發推理
