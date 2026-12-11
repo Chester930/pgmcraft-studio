@@ -63,3 +63,30 @@ def test_evaluate_against_golden():
     assert res["sections"]["f@0.5s"] == 1.0
     assert res["chords"]["majmin"] == 1.0
     assert res["key_changes"]["start_key_correct"]
+
+
+def test_key_change_node_detects_modulation():
+    from pgm_craft.workflow.music_analysis_bt import KeyChangeNode
+    from pgm_craft.workflow.nodes import Blackboard, NodeStatus
+    gb = ["Abm", "Db", "Gb", "Ebm"] * 6
+    eb = ["Ab", "Bb", "Gm", "Cm"] * 6
+    bars = gb + eb
+    mm = [{"measure": i + 1, "start_time": 2.0 * i, "end_time": 2.0 * (i + 1)} for i in range(len(bars))]
+    chords = [{"start_time": 2.0 * i, "end_time": 2.0 * (i + 1), "chord": c} for i, c in enumerate(bars)]
+    bb = Blackboard()
+    bb.set_val("measure_map", mm)
+    bb.set_val("chord_progression", chords)
+    bb.set_val("sections", [{"measure": 1, "name": "A1"}, {"measure": 25, "name": "B1"}])
+    assert KeyChangeNode().run(bb) == NodeStatus.SUCCESS
+    ch = bb["key_changes"]
+    assert [(c["key"], c["measure"]) for c in ch] == [("Gb", 1), ("Eb", 25)]
+
+
+def test_key_change_node_empty_inputs():
+    from pgm_craft.workflow.music_analysis_bt import KeyChangeNode
+    from pgm_craft.workflow.nodes import Blackboard, NodeStatus
+    bb = Blackboard()
+    bb.set_val("measure_map", [])
+    bb.set_val("chord_progression", [])
+    assert KeyChangeNode().run(bb) == NodeStatus.SUCCESS
+    assert bb["key_changes"] == []

@@ -473,6 +473,66 @@ class DynamicMeterChangeGuardNode(BaseNode):
             return NodeStatus.SUCCESS
 
 
+class KeyChangeNode(BaseNode):
+    """
+    【逐段調性／候選轉調點】
+    - 以 `chord_progression`（小節格點化後）逐小節收集和弦，呼叫 `band_chart.track_key_changes`
+      （順階和弦樣板 + Viterbi），轉調點對齊到 `sections` 的段落起點（±4 小節）。
+    - 輸出為「候選」：15 首實歌中，你的微笑 Gb→Eb→Gb→Eb 三次轉調全部對到段落起點，11 首單一調性無誤報。
+    - 不覆寫 `estimated_key`；下游可依 `key_changes` 逐段顯示調性與級數。
+    """
+    required_keys = ["chord_progression", "measure_map"]
+    optional_keys = ["sections"]
+    output_keys = ["key_changes"]
+
+    def __init__(self, window: int = 8, switch_cost: float = 3.0):
+        super().__init__("KeyChangeNode")
+        self.window = window
+        self.switch_cost = switch_cost
+
+    @staticmethod
+    def bar_chords(chords: list, measure_map: list) -> list:
+        """依時間重疊把和弦分配到各小節（重疊超過該小節 25% 才算），回傳每小節的和弦清單。"""
+        out = []
+        for m in measure_map:
+            t0 = float(m.get("start_time", 0.0))
+            t1 = float(m.get("end_time", t0 + 2.0))
+            length = max(t1 - t0, 1e-6)
+            labs = []
+            for c in chords or []:
+                ov = min(float(c.get("end_time", 0.0)), t1) - max(float(c.get("start_time", 0.0)), t0)
+                if ov > 0.25 * length and c.get("chord"):
+                    labs.append(c["chord"])
+            out.append(labs)
+        return out
+
+    def execute(self, blackboard: Blackboard) -> NodeStatus:
+        from pgm_craft.band_chart import track_key_changes
+        chords = blackboard.get_val("chord_progression") or []
+        measure_map = blackboard.get_val("measure_map") or []
+        if not chords or not measure_map:
+            blackboard.set_val("key_changes", [])
+            return NodeStatus.SUCCESS
+        try:
+            starts = []
+            for sec in blackboard.get_val("sections") or []:
+                if "measure" in sec:
+                    starts.append(int(sec["measure"]) - 1)
+            changes = track_key_changes(self.bar_chords(chords, measure_map), window=self.window,
+                                        switch_cost=self.switch_cost, section_starts=starts or None)
+            for c in changes:
+                m = measure_map[min(c["bar"], len(measure_map) - 1)]
+                c["measure"] = int(m.get("measure", c["bar"] + 1))
+                c["time"] = float(m.get("start_time", 0.0))
+                c["source"] = "candidate"
+            blackboard.set_val("key_changes", changes)
+            print(f"[{self.name}] 🎼 調性路徑：{' → '.join(c['key'] + '@m' + str(c['measure']) for c in changes)}")
+        except Exception as e:
+            print(f"[{self.name} Warning] 轉調偵測異常: {e}")
+            blackboard.set_val("key_changes", [])
+        return NodeStatus.SUCCESS
+
+
 def build_music_analysis_tree() -> SequenceNode:
     """
     建立 Stage 4 樂曲與和聲分析 Behavior Tree (已調整 correct execution order)
@@ -487,6 +547,7 @@ def build_music_analysis_tree() -> SequenceNode:
         SynthesizeStructureTrackNode(),
         SectionStructureNode(),          # 👈 讀取 measure_map 正確進行段落切分
         DownbeatAlignedSectionNode(),    # 👈 100% 強制將段落吸附對齊至小節第 1 拍 (Downbeat)
+        KeyChangeNode(),                 # 👈 逐段調性：候選轉調點對齊段落起點
         DynamicMeterChangeGuardNode()
     ])
 

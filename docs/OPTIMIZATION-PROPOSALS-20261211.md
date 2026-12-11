@@ -19,7 +19,11 @@
 | `InstrumentPresenceNode` 有分軌時改走 stem-based 判定，新增 `instrument_events`、`section_instrument_summary`；無分軌時沿用舊頻帶判定 | `pgm_craft/workflow/audio_nodes.py` | 已實作（本分支），舊測試不變 |
 | 黑板契約、參考文獻 | `docs/BLACKBOARD-CONTRACT.md`、`docs/REFERENCES.md` | 已更新 |
 
-尚未接進預設 BT 樹的部分（例如轉調偵測、和弦仲裁、鼓過門），目前是可被節點呼叫的函式，接線見下方各項。
+| 段落分析：All-In-One（若已安裝）→ Laplacian 頻譜分群 → 固定比例 fallback | `pgm_craft/structure.py`、`SectionStructureNode` | 已實作（本分支），見 1.1 量測 |
+| 評估工具：段落、和弦（mir_eval WCSR）、轉調點、樂器進出，與真值檔格式 | `pgm_craft/band_chart_eval.py` | 已實作（本分支），見 1.2 |
+| 轉調偵測節點：接在 `DownbeatAlignedSectionNode` 之後，輸出 `key_changes`（候選） | `KeyChangeNode`（`music_analysis_bt.py`） | 已實作（本分支），見 1.4 |
+
+尚未接進預設 BT 樹的部分（和弦仲裁、鼓過門、other 軌細分分類器），目前是可被節點呼叫的函式，接線見下方各項。
 
 ---
 
@@ -30,6 +34,15 @@
 - **現況：** `SectionStructureNode`（`pgm_craft/workflow/audio_nodes.py`）把全曲依固定比例切成 Intro 15%／Verse 35%／Chorus 35%／Outro，沒有分析音訊。下游的段落吸附（Pass 165）、Marker 匯出、Live 提詞器都建立在這個結果上。
 - **建議：** 加一個 `AllInOneSectionNode`（optional，失敗時 fallback 回現有節點），用 All-In-One（Kim & Nam, WASPAA 2023，`allin1` 套件）輸出段落邊界與功能標籤（intro / verse / chorus / bridge / outro）。它本身就吃分軌頻譜，也同時輸出 beat / downbeat，可多一個 downbeat 候選。
 - **依據：** 樂團譜任務 15 首都用 allin1 切段，再以人工覆寫修正少數段落；固定比例在任何一首都不會對。
+- **本分支已做：** 沒有 All-In-One 時改用 Laplacian 頻譜分群（McFee & Ellis, ISMIR 2014；`pgm_craft/structure.py`），小節格線同步、最短 4 小節、6 群。15 首實歌以 All-In-One 的段落邊界為參照（**不是人工真值**），`mir_eval.segment.detection` ±3 s F-measure：
+
+  | 方法 | 平均 F@3s |
+  |---|---|
+  | 舊版固定比例 | 0.185 |
+  | Laplacian，最短 2 小節，k=5／6／8 | 0.501／0.501／0.501 |
+  | Laplacian，最短 4 小節，k=5／6／8 | 0.524／**0.536**／0.529 |
+
+  限制：Laplacian 只知道「哪些段落相像」，標籤為 A1／B1，不是 verse／chorus；有功能標籤需求仍應安裝 All-In-One。
 - **再加一層：** 同一功能標籤的段落編號（A1 / A2、C1 / C2），以及 `band_chart.apply_band_overrides` 的人工覆寫。
 
 ### 1.2 建立「和弦／段落／樂器」的真值集與 mir_eval 評估
@@ -37,6 +50,7 @@
 - **現況：** 節拍已有 70 ms reference 評估與 `golden_benchmark.py`；和弦、段落、樂器進出沒有任何客觀數字，改了也無法判斷變好或變壞。
 - **建議：** 延伸 golden benchmark：每首存一份人工確認過的 `chords`（逐小節）、`sections`（邊界＋標籤）、`instrument_events`。評估用 mir_eval（Raffel et al., ISMIR 2014）的 `chord`（WCSR、root / majmin）與 `segment`（boundary hit rate、pairwise F）函式，數字才能和文獻比較。
 - **資料來源：** 樂團譜任務的使用者排練回報，每修一次就是一筆真值；15 首的初稿與修正紀錄在 `D:\Users\666\Desktop\樂團譜草稿\tool\`。
+- **本分支已做：** `pgm_craft/band_chart_eval.py` 與真值檔格式（見模組說明）；下一步是把使用者確認過的樂團譜轉成真值檔放進 golden benchmark。
 - **教訓：** 和弦真值若由某一模型對齊而來，該模型會被高估；兩種對齊都要報（實測 madmom 對齊 89.8% vs lv 對齊 86.1%）。
 
 ### 1.3 加入第二個機器學習和弦模型，並以仲裁規則合併
@@ -52,6 +66,7 @@
 - **建議：** 在和弦之後加 `KeyChangeNode`，呼叫 `band_chart.track_key_changes(逐小節和弦, section_starts=段落起點)`，輸出 `key_changes`（候選），Marker 與提詞器依段落顯示調性與級數（`band_chart.degree_of`）。
 - **依據：** 以順階和弦樣板＋Viterbi 偵測調性變化，與 Noland & Sandler（ISMIR 2006）、Mearns（QMUL 博論）在和弦序列上用 HMM 偵測轉調的思路相同。實測：你的微笑 Gb→Eb→Gb→Eb 三次轉調全部對到段落起點，11 首單一調性無誤報；三天三夜、存在、眉飛色舞有候選點待人工確認。
 - **限制：** 輸入和弦錯，轉調點就會錯；結果應標示為候選。
+- **本分支已做：** `KeyChangeNode` 已接進 `build_music_analysis_tree()`（段落對齊之後），輸出 `key_changes`；下游（Marker、提詞器）尚未讀取。
 
 ---
 

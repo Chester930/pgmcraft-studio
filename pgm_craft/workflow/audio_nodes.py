@@ -1380,7 +1380,7 @@ class SectionStructureNode(BaseNode):
         return NodeStatus.SUCCESS
 
 
-    MIN_BARS_FOR_AUDIO = 8
+    MIN_BARS_FOR_AUDIO = 16  # 分群至少需要數個 4 小節段落才有意義；短片段沿用固定比例
 
     def _audio_sections(self, blackboard: Blackboard, measure_map: list) -> list:
         """有音訊時的段落分析：All-In-One（若已安裝）→ Laplacian 頻譜分群（librosa）。無音訊回傳 []。
