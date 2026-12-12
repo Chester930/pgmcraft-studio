@@ -615,6 +615,42 @@ class TrackValidationNode(BaseNode):
             return NodeStatus.SUCCESS
 
 
+def _fill_outside_track_a(beats_a, beats_b, out_list) -> dict:
+    """把 B 軌在 A 軌涵蓋範圍外（前、後、長於 2 拍的空白）的拍子加入 out_list，回傳各類補入拍數。"""
+    a = np.asarray(beats_a, dtype=float)
+    b = np.asarray(beats_b, dtype=float)
+    counts = {"leading": 0, "trailing": 0, "gaps": 0}
+    if len(a) < 2 or len(b) == 0:
+        return counts
+    ta, tb = a[:, 0], b[:, 0]
+    ioi = float(np.median(np.diff(ta)))
+    if not np.isfinite(ioi) or ioi <= 0:
+        return counts
+    meter = int(max(2, min(12, int(np.max(a[:, 1])))))
+
+    def _label(ref_label, steps):
+        return int(((int(ref_label) - 1 + steps) % meter) + 1)
+
+    margin = 0.5 * ioi
+    # 前奏：從 A 第一拍往回數
+    lead = tb[tb < ta[0] - margin]
+    for k, t in enumerate(lead[::-1], start=1):
+        out_list.append([float(t), _label(a[0, 1], -k)])
+    counts["leading"] = int(len(lead))
+    # 尾奏：從 A 最後一拍往後數
+    trail = tb[tb > ta[-1] + margin]
+    for k, t in enumerate(trail, start=1):
+        out_list.append([float(t), _label(a[-1, 1], k)])
+    counts["trailing"] = int(len(trail))
+    # 中間長空白
+    for i in np.where(np.diff(ta) > 2.0 * ioi)[0]:
+        inside = tb[(tb > ta[i] + margin) & (tb < ta[i + 1] - margin)]
+        for k, t in enumerate(inside, start=1):
+            out_list.append([float(t), _label(a[i, 1], k)])
+        counts["gaps"] += int(len(inside))
+    return counts
+
+
 class BeatFusionArbitratorNode(BaseNode):
     """
     【雙軌融合仲裁衛兵】
@@ -787,6 +823,11 @@ class BeatFusionArbitratorNode(BaseNode):
                 "reason": "low_rhythm_energy"
             })
 
+        # 2026-12-12：A 軌沒有拍子的區段（無鼓前奏／尾奏／長空白）上面的迴圈走訪不到，
+        # 改由 B 軌補上；標籤依 A 軌拍號從相鄰的 A 拍往前／往後數，讓小節相位接得上。
+        filled_outside = _fill_outside_track_a(beats_a, beats_b, final_beats_list)
+        switched_to_b += sum(filled_outside.values())
+
         # 依時間升序排序
         final_beats_list.sort(key=lambda x: x[0])
 
@@ -810,6 +851,7 @@ class BeatFusionArbitratorNode(BaseNode):
             "conf_b": conf_b,
             "total_fused_beats": len(final_beats_arr),
             "track_b_spans": track_b_spans,  # Pass 163: 新增 B 軌接管時間軸區段明細
+            "filled_outside_track_a": filled_outside,
         }
         blackboard.set_val("beat_fusion_report", report)
 
