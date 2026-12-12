@@ -23,6 +23,7 @@ from pgm_craft.workflow.beat_tracking_bt import (
     _score_beat_grid_quality,
 )
 from pgm_craft.workflow.nodes import BaseNode, Blackboard, NodeStatus, SequenceNode
+from pgm_craft.audio_io import load_audio as _load_audio
 
 
 METER_PROFILES = {
@@ -1495,7 +1496,7 @@ class DrumBassOnsetCandidateExtractNode(BaseNode):
         try:
             import librosa
 
-            y, sr = librosa.load(path, sr=22050, mono=True)
+            y, sr = _load_audio(path, sr=22050, mono=True)
             if len(y) < sr * self.window_sec:
                 return [], {"status": "SKIPPED_TOO_SHORT"}
             onset_times = librosa.onset.onset_detect(y=y, sr=sr, units="time", backtrack=True)
@@ -1603,7 +1604,7 @@ class ChordMelodyOnsetSplitNode(BaseNode):
     def _split_onsets(self, audio_path: str) -> tuple[list[dict], list[dict]]:
         import librosa
 
-        y, sr = librosa.load(audio_path, sr=22050, mono=True)
+        y, sr = _load_audio(audio_path, sr=22050, mono=True)
         if len(y) < sr * self.window_sec:
             return [], []
 
@@ -1714,7 +1715,7 @@ class VocalMelodyEvidenceExtractNode(BaseNode):
     def _extract_onsets(self, audio_path: str) -> list[dict]:
         import librosa
 
-        y, sr = librosa.load(audio_path, sr=22050, mono=True)
+        y, sr = _load_audio(audio_path, sr=22050, mono=True)
         if len(y) < sr * self.window_sec:
             return []
 

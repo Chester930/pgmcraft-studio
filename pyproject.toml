@@ -53,3 +53,7 @@ pgm-craft = "pgm_craft.cli:main"
 where = ["."]
 include = ["pgm_craft*"]
 
+
+[tool.pytest.ini_options]
+# scratch/ 內是診斷腳本（部分在匯入時 exit），不是測試；只收集 tests/
+testpaths = ["tests"]

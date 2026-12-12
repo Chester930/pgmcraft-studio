@@ -156,6 +156,21 @@ class SynthesizeStructureTrackNode(BaseNode):
         return NodeStatus.SUCCESS
 
 
+def _duration_weighted_chord(chords, a: float, b: float) -> str:
+    """[a, b) 區間內依重疊時間加權的主要和弦；N/A 只在沒有其他和弦時才回傳。"""
+    weight = {}
+    for c in chords:
+        ov = min(float(c.get("end_time", 0.0)), b) - max(float(c.get("start_time", 0.0)), a)
+        if ov > 0:
+            name = c.get("chord", "N/A") or "N/A"
+            weight[name] = weight.get(name, 0.0) + ov
+    if not weight:
+        return "N/A"
+    real = {k: v for k, v in weight.items() if k not in ("N/A", "N.C.", "N")}
+    pool = real if real and sum(real.values()) >= 0.25 * sum(weight.values()) else weight
+    return max(pool, key=pool.get)
+
+
 class GridConstrainedChordNode(BaseNode):
     """
     【拍點格點和弦對齊與平滑化衛兵】
@@ -189,18 +204,10 @@ class GridConstrainedChordNode(BaseNode):
                 m_end = m.get("end_time", 0.0)
                 m_mid = m_start + (m_end - m_start) / 2.0
 
-                # 前半小節與後半小節分別採樣
-                chords_h1 = [
-                    c.get("chord", "N/A") for c in chords
-                    if c.get("start_time", 0.0) < m_mid and c.get("end_time", 0.0) > m_start
-                ]
-                chords_h2 = [
-                    c.get("chord", "N/A") for c in chords
-                    if c.get("start_time", 0.0) < m_end and c.get("end_time", 0.0) > m_mid
-                ]
-
-                main_h1 = max(set(chords_h1), key=chords_h1.count) if chords_h1 else "N/A"
-                main_h2 = max(set(chords_h2), key=chords_h2.count) if chords_h2 else "N/A"
+                # 前半小節與後半小節分別採樣；依重疊時間加權（2026-12-12：原本以段數投票，
+                # 只沾到邊的短和弦與佔滿半小節的和弦同票，段落長短不一的辨識結果會偏掉）
+                main_h1 = _duration_weighted_chord(chords, m_start, m_mid)
+                main_h2 = _duration_weighted_chord(chords, m_mid, m_end)
 
                 if main_h1 != "N/A" and main_h2 != "N/A" and main_h1 != main_h2:
                     # 顯著半小節和弦切換：輸出 2 個半小節和弦事件
@@ -264,23 +271,34 @@ class HarmonicSilenceGateNode(BaseNode):
     - 診斷 `harmonic_track_path` 段落音訊 RMS 能量。
     - 當段落 RMS < silence_threshold (靜音/留白區間) 時，將和弦標記強制重置為 `"N/A"`，消滅 Ghost Chords。
     """
-    optional_keys = ["chord_progression", "harmonic_track_path"]
-    output_keys = ["chord_progression"]
+    optional_keys = ["chord_progression", "harmonic_track_path", "no_vocals_path", "instrumental_path"]
+    output_keys = ["chord_progression", "harmonic_silence_gate_report"]
 
-    def __init__(self, silence_threshold: float = 0.01):
+    # 2026-12-12：原本以 harmonic_track_path 搭配固定門檻 0.01（約 −40 dBFS）。快速分軌只有 4 軌，
+    # 和聲軌幾乎只剩貝斯；05_haikuo 前 66 s 貝斯未進來（−90 dB），前奏和弦全被清成 N/A（40／133 段）。
+    # 改以去人聲伴奏為參考，門檻為整軌 RMS 的 rel_threshold 倍、下限 abs_floor。
+    def __init__(self, silence_threshold: float = 1e-3, rel_threshold: float = 0.03):
         super().__init__("HarmonicSilenceGateNode")
-        self.silence_threshold = silence_threshold
+        self.silence_threshold = silence_threshold   # 絕對下限（約 −60 dBFS）
+        self.rel_threshold = rel_threshold
 
     def execute(self, blackboard: Blackboard) -> NodeStatus:
         chords = blackboard.get_val("chord_progression", [])
-        harm_path = blackboard.get_val("harmonic_track_path")
+        harm_path = None
+        for key in ("no_vocals_path", "instrumental_path", "harmonic_track_path"):
+            p = blackboard.get_val(key)
+            if p and os.path.exists(p):
+                harm_path = p
+                break
 
-        if not chords or not harm_path or not os.path.exists(harm_path):
+        if not chords or not harm_path:
             return NodeStatus.SUCCESS
 
         try:
             y, sr = sf.read(harm_path)
             y = _to_mono(y)
+            overall = float(np.sqrt(np.mean(y ** 2))) if len(y) else 0.0
+            threshold = max(self.silence_threshold, self.rel_threshold * overall)
 
             cleaned_chords = []
             for item in chords:
@@ -296,11 +314,16 @@ class HarmonicSilenceGateNode(BaseNode):
                 else:
                     seg_rms = 0.0
 
-                if seg_rms < self.silence_threshold:
+                if seg_rms < threshold:
                     c_item["chord"] = "N/A"
                 cleaned_chords.append(c_item)
 
             blackboard.set_val("chord_progression", cleaned_chords)
+            blackboard.set_val("harmonic_silence_gate_report", {
+                "reference_track": os.path.basename(harm_path), "threshold_rms": round(threshold, 6),
+                "gated": int(sum(1 for a, b in zip(chords, cleaned_chords)
+                                 if b["chord"] == "N/A" and a.get("chord") not in ("N/A", None))),
+            })
             print(f"[{self.name}] 🛡️ 和聲靜音閘門過濾完畢，已過濾靜音區虛構 Ghost Chords。")
         except Exception as e:
             print(f"[{self.name} Warning] 和聲靜音閘門執行異常: {e}")
@@ -473,6 +496,147 @@ class DynamicMeterChangeGuardNode(BaseNode):
             return NodeStatus.SUCCESS
 
 
+class KeyChangeNode(BaseNode):
+    """
+    【逐段調性／候選轉調點】
+    - 以 `chord_progression`（小節格點化後）逐小節收集和弦，呼叫 `band_chart.track_key_changes`
+      （順階和弦樣板 + Viterbi），轉調點對齊到 `sections` 的段落起點（±4 小節）。
+    - 輸出為「候選」：15 首實歌中，你的微笑 Gb→Eb→Gb→Eb 三次轉調全部對到段落起點，11 首單一調性無誤報。
+    - 不覆寫 `estimated_key`；下游可依 `key_changes` 逐段顯示調性與級數。
+    """
+    required_keys = ["chord_progression", "measure_map"]
+    optional_keys = ["sections"]
+    output_keys = ["key_changes"]
+
+    def __init__(self, window: int = 8, switch_cost: float = 3.0):
+        super().__init__("KeyChangeNode")
+        self.window = window
+        self.switch_cost = switch_cost
+
+    @staticmethod
+    def bar_chords(chords: list, measure_map: list) -> list:
+        """依時間重疊把和弦分配到各小節（重疊超過該小節 25% 才算），回傳每小節的和弦清單。"""
+        out = []
+        for m in measure_map:
+            t0 = float(m.get("start_time", 0.0))
+            t1 = float(m.get("end_time", t0 + 2.0))
+            length = max(t1 - t0, 1e-6)
+            labs = []
+            for c in chords or []:
+                ov = min(float(c.get("end_time", 0.0)), t1) - max(float(c.get("start_time", 0.0)), t0)
+                if ov > 0.25 * length and c.get("chord"):
+                    labs.append(c["chord"])
+            out.append(labs)
+        return out
+
+    def execute(self, blackboard: Blackboard) -> NodeStatus:
+        from pgm_craft.band_chart import track_key_changes
+        chords = blackboard.get_val("chord_progression") or []
+        measure_map = blackboard.get_val("measure_map") or []
+        if not chords or not measure_map:
+            blackboard.set_val("key_changes", [])
+            return NodeStatus.SUCCESS
+        try:
+            starts = []
+            for sec in blackboard.get_val("sections") or []:
+                if "measure" in sec:
+                    starts.append(int(sec["measure"]) - 1)
+            changes = track_key_changes(self.bar_chords(chords, measure_map), window=self.window,
+                                        switch_cost=self.switch_cost, section_starts=starts or None)
+            for c in changes:
+                m = measure_map[min(c["bar"], len(measure_map) - 1)]
+                c["measure"] = int(m.get("measure", c["bar"] + 1))
+                c["time"] = float(m.get("start_time", 0.0))
+                c["source"] = "candidate"
+            blackboard.set_val("key_changes", changes)
+            print(f"[{self.name}] 🎼 調性路徑：{' → '.join(c['key'] + '@m' + str(c['measure']) for c in changes)}")
+        except Exception as e:
+            print(f"[{self.name} Warning] 轉調偵測異常: {e}")
+            blackboard.record_degradation(self.name, f"key tracking failed: {e}", "no_key_changes")
+            blackboard.set_val("key_changes", [])
+        return NodeStatus.SUCCESS
+
+
+class LvChordiaChordNode(BaseNode):
+    """以 lv-chordia 取代範本比對的和弦辨識（原始段落，交給 GridConstrainedChordNode 對齊小節）。
+
+    分析原始混音（與樂團譜工具相同）；調性沿用 KeyChordAnalysisNode。未安裝、停用重型模型或推論失敗時
+    保留原和弦並記錄降級。詳見 pgm_craft/chord_lvchordia.py。
+    """
+    required_keys = []
+    optional_keys = ["audio_path", "chord_progression"]
+    output_keys = ["chord_progression", "chord_source", "lv_chordia_segments"]
+
+    def __init__(self):
+        super().__init__("LvChordiaChordNode")
+
+    def execute(self, blackboard: Blackboard) -> NodeStatus:
+        from pgm_craft.chord_lvchordia import recognize, segments_to_progression
+        audio_path = blackboard.get_val("audio_path")
+        try:
+            if not audio_path or not os.path.exists(audio_path):
+                raise FileNotFoundError(f"audio_path 不存在：{audio_path}")
+            segments = recognize(audio_path)
+            if not segments:
+                raise ValueError("lv-chordia 沒有回傳任何和弦段落")
+        except Exception as e:
+            print(f"[{self.name} Warning] lv-chordia 無法執行，保留原和弦：{e}")
+            blackboard.record_degradation(self.name, e, "chroma_template_chords")
+            blackboard.set_val("chord_source", "chroma_template")
+            return NodeStatus.SUCCESS
+        blackboard.set_val("lv_chordia_segments", segments)
+        blackboard.set_val("chord_progression", segments_to_progression(segments))
+        blackboard.set_val("chord_source", "lv-chordia")
+        print(f"[{self.name}] lv-chordia 和弦辨識：{len(segments)} 段")
+        return NodeStatus.SUCCESS
+
+
+class BeatThisDownbeatNode(BaseNode):
+    """以 Beat This 的小節第一拍校正拍號相位（只改拍號，不動拍子時間）。
+
+    放在 MeasureMapNode 之前，作為最後決定相位的節點。未安裝 beat-this、停用重型模型或推論失敗時，
+    保留原拍號並記錄降級。詳見 pgm_craft/downbeat_phase.py。
+    """
+    required_keys = ["beats"]
+    optional_keys = ["audio_path", "refined_beats"]
+    output_keys = ["beats", "refined_beats", "beat_this_downbeats", "downbeat_phase_report"]
+
+    def __init__(self):
+        super().__init__("BeatThisDownbeatNode")
+
+    def execute(self, blackboard: Blackboard) -> NodeStatus:
+        from pgm_craft.downbeat_phase import detect_downbeats, relabel_beats
+        audio_path = blackboard.get_val("audio_path")
+        try:
+            if not audio_path or not os.path.exists(audio_path):
+                raise FileNotFoundError(f"audio_path 不存在：{audio_path}")
+            downbeats = detect_downbeats(audio_path)
+        except Exception as e:
+            print(f"[{self.name} Warning] Beat This 無法執行，保留原拍號：{e}")
+            blackboard.record_degradation(self.name, e, "keep_existing_downbeat_phase")
+            return NodeStatus.SUCCESS
+
+        blackboard.set_val("beat_this_downbeats", downbeats)
+        report = {}
+        for key in ("refined_beats", "beats"):
+            arr = blackboard.get_val(key)
+            if arr is None or len(arr) == 0:
+                continue
+            arr = np.asarray(arr, dtype=float)
+            if arr.ndim != 2 or arr.shape[1] < 2:
+                continue
+            labels, rep = relabel_beats(arr[:, 0], arr[:, 1].astype(int), downbeats)
+            new = arr.copy()
+            new[:, 1] = labels
+            blackboard.set_val(key, new)
+            report[key] = rep
+        blackboard.set_val("downbeat_phase_report", report)
+        rep = report.get("refined_beats") or report.get("beats") or {}
+        print(f"[{self.name}] 小節第一拍以 Beat This 校正：對上 {rep.get('matched_downbeats')}/"
+              f"{rep.get('external_downbeats')}，拍號 {rep.get('meter')}，改動 {rep.get('changed_labels')} 拍")
+        return NodeStatus.SUCCESS
+
+
 def build_music_analysis_tree() -> SequenceNode:
     """
     建立 Stage 4 樂曲與和聲分析 Behavior Tree (已調整 correct execution order)
@@ -480,13 +644,16 @@ def build_music_analysis_tree() -> SequenceNode:
     return SequenceNode("MusicAnalysisRoot", [
         SynthesizeHarmonicTrackNode(),
         KeyChordAnalysisNode(),
+        LvChordiaChordNode(),           # 👈 lv-chordia 取代範本比對和弦（2026-12-12）
         MultiBandChromaKeyNode(),       # 👈 Bass 根音多頻段對齊校正
+        BeatThisDownbeatNode(),         # 👈 以 Beat This 校正小節第一拍相位（2026-12-12）
         MeasureMapNode(),               # 👈 產出 measure_map 供後面節點使用
         GridConstrainedChordNode(),     # 👈 結合 measure_map 小節平滑化
         HarmonicSilenceGateNode(),       # 👈 過濾留白靜音區間之 Ghost Chords
         SynthesizeStructureTrackNode(),
         SectionStructureNode(),          # 👈 讀取 measure_map 正確進行段落切分
         DownbeatAlignedSectionNode(),    # 👈 100% 強制將段落吸附對齊至小節第 1 拍 (Downbeat)
+        KeyChangeNode(),                 # 👈 逐段調性：候選轉調點對齊段落起點
         DynamicMeterChangeGuardNode()
     ])
 

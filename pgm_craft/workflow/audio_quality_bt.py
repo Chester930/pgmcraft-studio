@@ -23,6 +23,7 @@ import scipy.signal
 
 from pgm_craft.workflow.nodes import BaseNode, NodeStatus, Blackboard
 from pgm_craft.workflow.nodes import SequenceNode, FallbackNode
+from pgm_craft.audio_io import load_audio as _load_audio
 
 
 # ---------------------------------------------------------------------------
@@ -116,9 +117,9 @@ class AudioLoadNode(BaseNode):
         try:
             import librosa
             try:
-                y, sr = librosa.load(audio_path, sr=None, mono=False, res_type="soxr_hq")
+                y, sr = _load_audio(audio_path, sr=None, mono=False, res_type="soxr_hq")
             except Exception:
-                y, sr = librosa.load(audio_path, sr=None, mono=False)
+                y, sr = _load_audio(audio_path, sr=None, mono=False)
             blackboard.set_val("y", y)
             blackboard.set_val("sr", int(sr))
             blackboard.set_val("target_analysis_path", audio_path)

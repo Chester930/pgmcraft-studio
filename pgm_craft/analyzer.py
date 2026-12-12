@@ -5,6 +5,7 @@ Handles Dynamic Beat/Downbeat Tracking, Key Detection, and Measure Chord Analysi
 
 import numpy as np
 import librosa
+from pgm_craft.audio_io import load_audio as _load_audio
 
 try:
     from BeatNet.BeatNet import BeatNet
@@ -75,7 +76,7 @@ class MusicAnalyzer:
         return beats
 
     def _librosa_fallback(self, audio_path):
-        y, sr = librosa.load(audio_path, sr=22050, mono=True)
+        y, sr = _load_audio(audio_path, sr=22050, mono=True)
         tempo, beat_frames = librosa.beat.beat_track(y=y, sr=sr, units='frames')
         beat_times = librosa.frames_to_time(beat_frames, sr=sr)
         if len(beat_times) == 0:
@@ -99,7 +100,7 @@ class MusicAnalyzer:
 
     def analyze_key(self, audio_path):
         """Estimate musical key (e.g. C Major, F Minor)"""
-        y, sr = librosa.load(audio_path, sr=22050, mono=True)
+        y, sr = _load_audio(audio_path, sr=22050, mono=True)
         chroma = librosa.feature.chroma_cqt(y=y, sr=sr)
         chroma_avg = np.mean(chroma, axis=1)
 
@@ -119,7 +120,7 @@ class MusicAnalyzer:
 
     def analyze_chords(self, audio_path, beats):
         """Analyze chords per measure for transcription reference."""
-        y, sr = librosa.load(audio_path, sr=22050, mono=True)
+        y, sr = _load_audio(audio_path, sr=22050, mono=True)
         chroma = librosa.feature.chroma_cqt(y=y, sr=sr)
         
         downbeat_indices = [i for i, b in enumerate(beats) if int(b[1]) == 1]

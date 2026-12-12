@@ -28,6 +28,17 @@ def _float_list(values, ndigits=3):
     return [round(float(v), ndigits) for v in values]
 
 
+def _merge_degradations(blackboard) -> list:
+    """把節點記錄的降級與 pgm_craft.degradations（非節點程式碼，如 separator）的暫存合併。"""
+    from pgm_craft.degradations import drain
+    items = list(blackboard.get_val("node_degradations", []) or [])
+    for d in drain():
+        if not any(x["node"] == d["node"] and x["fallback"] == d["fallback"] for x in items):
+            items.append(d)
+    blackboard.set_val("node_degradations", items)
+    return items
+
+
 class PGMCraftEngine:
     def __init__(self, enable_stem_separation=True, validate_contracts=False, deterministic=True):
         # Must run before any BT node executes -- BeatNet/torch/Demucs are all
@@ -209,6 +220,7 @@ class PGMCraftEngine:
             "workflow_status": workflow_status,
             "workflow_trace": workflow_trace,
             "ai_model_status": blackboard.get_val("ai_model_status", {}),
+            "node_degradations": _merge_degradations(blackboard),
             "measure_map_status": measure_map_status,
             "measure_map_warnings": measure_map_warnings,
             "measure_map": measure_map,

@@ -7,6 +7,7 @@ import os
 import re
 import json
 import numpy as np
+from typing import Optional
 
 import librosa
 from pgm_craft.workflow.nodes import BaseNode, NodeStatus, Blackboard
@@ -14,6 +15,7 @@ from pgm_craft.workflow.downloaders import URLDownloaderDispatcher
 from pgm_craft.separator import CascadedStemSeparator
 from pgm_craft.analyzer import MusicAnalyzer
 from pgm_craft.synthesizer import PGMSynthesizer
+from pgm_craft.audio_io import load_audio as _load_audio
 
 
 class VideoURLDownloadNode(BaseNode):
@@ -75,9 +77,9 @@ class AudioLoadNode(BaseNode):
         
         try:
             # 優先採用 soxr_hq 母帶級高精度重採樣
-            y, sr = librosa.load(audio_path, sr=22050, mono=True, res_type="soxr_hq")
+            y, sr = _load_audio(audio_path, sr=22050, mono=True, res_type="soxr_hq")
         except Exception:
-            y, sr = librosa.load(audio_path, sr=22050, mono=True)
+            y, sr = _load_audio(audio_path, sr=22050, mono=True)
 
         blackboard.set_val("y", y)
         blackboard.set_val("sr", sr)
@@ -1273,8 +1275,12 @@ class BasicPitchNode(BaseNode):
 
         ai_status = blackboard.get_val("ai_model_status", {})
         try:
-            from basic_pitch.inference import predict_and_save
-            predict_and_save([standardized_input], output_dir, save_midi=True, sonify_midi=False, save_model_outputs=False, save_notes=False)
+            # basic-pitch 0.4 起 predict_and_save 必須傳模型路徑，且輸出檔名為 <stem>_basic_pitch.mid；
+            # 改用 predict() 取得 PrettyMIDI 並直接寫到 melody_lead.mid，後續碎音過濾才會作用在正確檔案。
+            from basic_pitch import ICASSP_2022_MODEL_PATH
+            from basic_pitch.inference import predict
+            _, midi_data, _ = predict(standardized_input, ICASSP_2022_MODEL_PATH)
+            midi_data.write(midi_path)
             ai_status["basic_pitch"] = "REAL_MODEL"
             # 對 BasicPitch 導出的 MIDI 進行 Min Note Duration > 80ms 碎音過濾
             self._filter_ghost_notes(midi_path)
@@ -1282,6 +1288,7 @@ class BasicPitchNode(BaseNode):
             print(f"[BT Node: {self.name}] basic_pitch not available ({exc}). Using fallback melody guide.")
             self._write_fallback_melody_midi(beats, midi_path)
             ai_status["basic_pitch"] = f"FALLBACK_DSP ({exc})"
+            blackboard.record_degradation(self.name, f"basic_pitch unavailable: {exc}", "fallback_melody_guide")
 
         blackboard.set_val("ai_model_status", ai_status)
         blackboard.set_val("melody_lead_midi", midi_path)
@@ -1343,8 +1350,19 @@ class SectionStructureNode(BaseNode):
 
         total_measures = len(measure_map)
         sections = []
+        try:
+            sections = self._audio_sections(blackboard, measure_map)
+        except Exception as exc:
+            print(f"[BT Node: {self.name}] Audio-based segmentation failed ({exc}); using fixed-ratio fallback.")
+            blackboard.record_degradation(self.name, f"audio segmentation failed: {exc}", "fixed_ratio_sections")
+            sections = []
+        else:
+            if not sections and total_measures >= self.MIN_BARS_FOR_AUDIO:
+                blackboard.record_degradation(self.name, "no audio available for segmentation", "fixed_ratio_sections")
 
-        if total_measures < 4:
+        if sections:
+            pass
+        elif total_measures < 4:
             sections.append({"measure": 1, "name": "Main", "start_time": measure_map[0]["start_time"]})
         else:
             intro_end = max(2, int(total_measures * 0.15))
@@ -1370,6 +1388,54 @@ class SectionStructureNode(BaseNode):
         blackboard.set_val("sections_json", json_path)
         print(f"[BT Node: {self.name}] Segmented track into {len(sections)} sections and exported to {json_path}.")
         return NodeStatus.SUCCESS
+
+
+    MIN_BARS_FOR_AUDIO = 16  # 分群至少需要數個 4 小節段落才有意義；短片段沿用固定比例
+
+    def _audio_sections(self, blackboard: Blackboard, measure_map: list) -> list:
+        """有音訊時的段落分析：All-In-One（若已安裝）→ Laplacian 頻譜分群（librosa）。無音訊回傳 []。
+
+        Laplacian 版在 15 首實歌上，以 All-In-One 邊界為參照 F@3s＝0.536（舊固定比例 0.185）。
+        """
+        if len(measure_map) < self.MIN_BARS_FOR_AUDIO:
+            return []
+        from pgm_craft import band_chart as bc
+        from pgm_craft import structure as st
+        edges = bc.bar_edges_from_measure_map(measure_map)
+        starts = edges[:-1]
+        audio_path = blackboard.get_val("structure_track_path") or blackboard.get_val("audio_path")
+        if audio_path and os.path.exists(str(audio_path)):
+            segs = st.allin1_sections(str(audio_path))
+            if segs:
+                out, count, seen = [], {}, set()
+                for seg in segs:
+                    if seg["label"] in ("start", "end"):
+                        continue
+                    b = int(np.argmin([abs(x - seg["start"]) for x in starts]))
+                    if b in seen:
+                        continue
+                    seen.add(b)
+                    name = seg["label"].capitalize()
+                    count[name] = count.get(name, 0) + 1
+                    out.append({"measure": int(measure_map[b].get("measure", b + 1)),
+                                "name": name if name in ("Intro", "Outro") else f"{name} {count[name]}",
+                                "start_time": float(starts[b]), "source": "allin1"})
+                if out:
+                    return out
+        # 優先使用結構分軌混音（Vocals+Drums+Other）；否則才用黑板上的全曲 y（可能是立體聲，先轉單聲道）
+        if audio_path and os.path.exists(str(audio_path)):
+            y, sr = _load_audio(str(audio_path), sr=22050, mono=True)
+        else:
+            y, sr = blackboard.get_val("y"), blackboard.get_val("sr", 22050)
+            if y is None:
+                return []
+            y = np.asarray(y, dtype=float)
+            if y.ndim > 1:
+                y = y.mean(axis=0) if y.shape[0] <= 2 else y.mean(axis=1)
+        segs = st.name_segments(st.laplacian_segments(np.asarray(y, dtype=float), int(sr), edges, k=6, min_bars=4))
+        return [{"measure": int(measure_map[x["bar_start"]].get("measure", x["bar_start"] + 1)),
+                 "name": x["label"], "start_time": float(x["start_time"]), "end_time": float(x["end_time"]),
+                 "cluster": int(x["cluster"]), "source": "laplacian"} for x in segs]
 
 
 class CREPEPitchNode(BaseNode):
@@ -1398,21 +1464,31 @@ class CREPEPitchNode(BaseNode):
         json_path = os.path.join(output_dir, "pitch_contour.json")
 
         ai_status = blackboard.get_val("ai_model_status", {})
+        # 順序：crepe（TensorFlow，原實作）→ torchcrepe tiny（同一 CREPE 架構的 PyTorch 版，CPU 30 秒人聲約 6 秒）
+        # → librosa pyin（記為降級）。三者都只分析人聲軌 vocal_input，不使用黑板上的全曲混音。
+        pitch_data = None
+        errors = []
         try:
             import crepe  # pyright: ignore[reportMissingImports]
-            y, sr = librosa.load(vocal_input, sr=16000, mono=True)
-            # 低通濾波切除 >3.5kHz 極高頻打擊與噴麥雜聲
+            y, sr = _load_audio(vocal_input, sr=16000, mono=True)
             y_clean = self._apply_vocal_lowpass(y, sr)
             time_stamps, frequency, confidence, _ = crepe.predict(y_clean, sr, viterbi=True)
-            pitch_data = [
-                {"time": round(float(t), 3), "freq_hz": round(float(f), 2), "confidence": round(float(c), 2)}
-                for t, f, c in zip(time_stamps, frequency, confidence) if c > 0.5
-            ]
+            pitch_data = self._to_contour(time_stamps, frequency, confidence)
             ai_status["crepe_pitch"] = "REAL_MODEL"
         except Exception as exc:
-            print(f"[BT Node: {self.name}] CREPE unavailable ({exc}). Using Librosa pyin fallback.")
+            errors.append(f"crepe: {exc}")
+        if pitch_data is None:
+            try:
+                pitch_data = self._torchcrepe_track(vocal_input)
+                ai_status["crepe_pitch"] = "REAL_MODEL (torchcrepe tiny)"
+            except Exception as exc:
+                errors.append(f"torchcrepe: {exc}")
+        if pitch_data is None:
+            reason = "; ".join(errors)
+            print(f"[BT Node: {self.name}] CREPE unavailable ({reason}). Using Librosa pyin fallback.")
             pitch_data = self._fallback_pitch_tracking(vocal_input, blackboard)
-            ai_status["crepe_pitch"] = f"FALLBACK_DSP ({exc})"
+            ai_status["crepe_pitch"] = f"FALLBACK_DSP ({reason})"
+            blackboard.record_degradation(self.name, f"CREPE unavailable: {reason}", "librosa_pyin")
 
         blackboard.set_val("ai_model_status", ai_status)
         with open(json_path, "w", encoding="utf-8") as f:
@@ -1435,16 +1511,44 @@ class CREPEPitchNode(BaseNode):
         except Exception:
             return y
 
+    @staticmethod
+    def _to_contour(times, freqs, confs, min_conf: float = 0.5) -> list:
+        return [
+            {"time": round(float(t), 3), "freq_hz": round(float(f), 2), "confidence": round(float(c), 2)}
+            for t, f, c in zip(times, freqs, confs) if c > min_conf and f > 0
+        ]
+
+    def _torchcrepe_track(self, audio_path) -> list:
+        from pgm_craft.runtime_flags import ensure_heavy_models_allowed
+        ensure_heavy_models_allowed("torchcrepe")
+        import torch
+        import torchcrepe  # pyright: ignore[reportMissingImports]
+        y, sr = _load_audio(audio_path, sr=16000, mono=True)
+        y_clean = np.asarray(self._apply_vocal_lowpass(y, sr), dtype=np.float32)
+        hop = 160  # 10 ms
+        f0, periodicity = torchcrepe.predict(
+            torch.from_numpy(y_clean)[None], sr, hop, 65.0, 1000.0, "tiny",
+            return_periodicity=True, batch_size=1024, device="cpu")
+        periodicity = torchcrepe.filter.median(periodicity, 3)
+        f0 = f0[0].numpy()
+        conf = periodicity[0].numpy()
+        times = np.arange(len(f0)) * hop / sr
+        return self._to_contour(times, f0, conf)
+
     def _fallback_pitch_tracking(self, audio_path, blackboard):
         try:
-            y = blackboard.get_val("y")
-            sr = blackboard.get_val("sr", 22050)
-            if y is None:
-                y, sr = librosa.load(audio_path, sr=sr, mono=True)
-            elif y.ndim > 1:
-                y = y.mean(axis=0) if y.shape[0] <= 2 else y.mean(axis=1)
-            f0, voiced_flag, _ = librosa.pyin(y, fmin=float(librosa.note_to_hz('C2')), fmax=float(librosa.note_to_hz('C7')), sr=sr)
-            times = librosa.times_like(f0, sr=sr)
+            # 只分析人聲軌（audio_path＝vocal_input）；舊版優先用黑板全曲 y，等於追蹤整首混音且在 44.1k 下極慢
+            if audio_path and os.path.exists(str(audio_path)):
+                y, sr = _load_audio(str(audio_path), sr=22050, mono=True)
+            else:
+                y, sr = blackboard.get_val("y"), blackboard.get_val("sr", 22050)
+                if y is None:
+                    return []
+                y = np.asarray(y, dtype=float)
+                if y.ndim > 1:
+                    y = y.mean(axis=0) if y.shape[0] <= 2 else y.mean(axis=1)
+            f0, voiced_flag, _ = librosa.pyin(y, fmin=65.0, fmax=1000.0, sr=sr, frame_length=2048, hop_length=512)
+            times = librosa.times_like(f0, sr=sr, hop_length=512)
             results = []
             for t, f, v in zip(times, f0, voiced_flag):
                 if v and not np.isnan(f):
@@ -1508,6 +1612,7 @@ class PodcastSpeechNode(BaseNode):
             print(f"[BT Node: {self.name}] Whisper unavailable ({exc}). Using speech energy fallback.")
             transcript_list = self._fallback_speech_segmentation(audio_path, blackboard)
             ai_status["whisper_speech"] = f"FALLBACK_SPEECH_ENERGY ({exc})"
+            blackboard.record_degradation(self.name, f"Whisper unavailable: {exc}", "speech_energy_segmentation")
 
         blackboard.set_val("ai_model_status", ai_status)
 
@@ -1527,7 +1632,7 @@ class PodcastSpeechNode(BaseNode):
             y = blackboard.get_val("y")
             sr = blackboard.get_val("sr", 22050)
             if y is None:
-                y, sr = librosa.load(audio_path, sr=sr, mono=True)
+                y, sr = _load_audio(audio_path, sr=sr, mono=True)
             duration = float(len(y) / sr) if len(y) > 0 else 2.0
             segments = []
             sec_len = 5.0
@@ -1569,16 +1674,63 @@ class PodcastSpeechNode(BaseNode):
 
 
 class InstrumentPresenceNode(BaseNode):
-    """Analyzes per-measure instrument presence & spectral matrix (Drums, Bass, Vocals, Melody)."""
+    """Analyzes per-measure instrument presence & spectral matrix (Drums, Bass, Vocals, Melody).
+
+    有分軌（blackboard `stems` 內含 drums / bass / vocals / guitar / piano / other 檔案）時改走
+    stem-based 判定（`pgm_craft.band_chart`）：逐軌逐小節 RMS、相對該軌大聲程度的門檻、防抖，
+    並輸出樂器進出事件與段落樂器摘要；沒有分軌時沿用整首混音的頻帶判定（legacy）。
+    """
     required_keys = ["measure_map"]
-    optional_keys = ["audio_path", "output_dir", "y", "sr"]
-    output_keys = ["instrument_matrix", "instrument_presence_json"]
+    optional_keys = ["audio_path", "output_dir", "y", "sr", "stems", "sections", "stem_sublabel_scores"]
+    output_keys = ["instrument_matrix", "instrument_presence_json", "instrument_events", "section_instrument_summary"]
+
+    STEM_LABELS = {"vocals": "Vo", "drums": "Dr", "bass": "Bs", "guitar": "Gtr", "piano": "Pn", "other": "Kb"}
+    VOCAL_HOLD = 4
+    DEFAULT_HOLD = 2
 
     def __init__(self):
         super().__init__("InstrumentPresenceNode")
 
+    def _stem_based(self, blackboard: Blackboard, measure_map: list) -> Optional[dict]:
+        from pgm_craft import band_chart as bc
+        stems = blackboard.get_val("stems") or {}
+        paths = {k: stems[k] for k in self.STEM_LABELS if isinstance(stems.get(k), str) and os.path.exists(stems[k])}
+        if not paths or not measure_map:
+            return None
+        edges = bc.bar_edges_from_measure_map(measure_map)
+        activity, levels, labels = {}, {}, dict(self.STEM_LABELS)
+        for stem, path in paths.items():
+            y, sr = _load_audio(path, sr=11025, mono=True)
+            lv = bc.bar_levels_db(y, sr, edges)
+            act = bc.stem_activity(lv)
+            hold = self.VOCAL_HOLD if stem == "vocals" else self.DEFAULT_HOLD
+            levels[stem] = [round(v, 1) for v in lv]
+            activity[stem] = bc.debounce(act, hold)
+        # optional：other / piano 依逐小節分類分數細分（例如 PANNs → {"other": {"Str": [...], "Org": [...]}}）
+        sub_scores = blackboard.get_val("stem_sublabel_scores") or {}
+        for stem, default in (("other", "Kb"), ("piano", "Pn")):
+            if stem in activity and sub_scores.get(stem):
+                parts = bc.assign_stem_sublabels(sub_scores[stem], activity.pop(stem), default=default)
+                labels.pop(stem, None)
+                for g, act in parts.items():
+                    if any(act):
+                        activity[f"{stem}:{g}"] = act
+                        labels[f"{stem}:{g}"] = g
+        events = bc.activity_events(activity, labels)
+        sections = blackboard.get_val("sections") or []
+        summary = bc.section_instrument_summary(sections, measure_map, activity, labels) if sections else []
+        return {"activity": activity, "levels": levels, "labels": labels, "events": events, "summary": summary}
+
     def execute(self, blackboard: Blackboard) -> NodeStatus:
         measure_map = blackboard.get_val("measure_map") or []
+        try:
+            stem_result = self._stem_based(blackboard, measure_map)
+        except Exception as exc:
+            print(f"[BT Node: {self.name}] Stem-based presence failed ({exc}); falling back to mix analysis.")
+            blackboard.record_degradation(self.name, f"stem-based presence failed: {exc}", "mix_band_energy")
+            stem_result = None
+        if stem_result is not None:
+            return self._export_stem_based(blackboard, measure_map, stem_result)
         audio_path = blackboard.get_val("audio_path")
         output_dir = blackboard.get_val("output_dir", "outputs")
         os.makedirs(output_dir, exist_ok=True)
@@ -1590,7 +1742,7 @@ class InstrumentPresenceNode(BaseNode):
             y = blackboard.get_val("y")
             sr = blackboard.get_val("sr", 22050)
             if y is None and audio_path and os.path.exists(audio_path):
-                y, sr = librosa.load(audio_path, sr=sr, mono=True)
+                y, sr = _load_audio(audio_path, sr=sr, mono=True)
 
             for m in measure_map:
                 m_num = m.get("measure", 1)
@@ -1611,6 +1763,7 @@ class InstrumentPresenceNode(BaseNode):
                         rms, bass_e, vocal_e, drums_e = 0.0, 0.0, 0.0, 0.0
                 else:
                     rms, bass_e, vocal_e, drums_e = 0.1, 0.1, 0.1, 0.1
+                    blackboard.record_degradation(self.name, "no audio available", "constant_presence_values")
 
                 matrix.append({
                     "measure": m_num,
@@ -1624,6 +1777,7 @@ class InstrumentPresenceNode(BaseNode):
 
         except Exception as exc:
             print(f"[BT Node: {self.name}] Error analyzing instrument presence ({exc}). Using default matrix.")
+            blackboard.record_degradation(self.name, f"presence analysis error: {exc}", "all_instruments_present")
             matrix = [
                 {"measure": m.get("measure", idx+1), "start_time": m.get("start_time", 0.0), "end_time": m.get("end_time", 2.0),
                  "bass_present": True, "drums_present": True, "vocal_present": True, "energy_rms": 0.1}
@@ -1635,51 +1789,109 @@ class InstrumentPresenceNode(BaseNode):
 
         blackboard.set_val("instrument_matrix", matrix)
         blackboard.set_val("instrument_presence_json", json_path)
+        blackboard.set_val("instrument_events", [])
+        blackboard.set_val("section_instrument_summary", [])
         print(f"[BT Node: {self.name}] Exported instrument presence matrix to {json_path}.")
+        return NodeStatus.SUCCESS
+
+    def _export_stem_based(self, blackboard: Blackboard, measure_map: list, res: dict) -> NodeStatus:
+        output_dir = blackboard.get_val("output_dir", "outputs")
+        os.makedirs(output_dir, exist_ok=True)
+        json_path = os.path.join(output_dir, "instrument_presence.json")
+        act = res["activity"]
+        matrix = []
+        for i, m in enumerate(measure_map):
+            row = {
+                "measure": m.get("measure", i + 1),
+                "start_time": m.get("start_time", 0.0),
+                "end_time": m.get("end_time", m.get("start_time", 0.0) + 2.0),
+                "stem_based": True,
+                "instruments": [res["labels"][k] for k, a in act.items() if i < len(a) and a[i]],
+            }
+            for k, a in act.items():
+                row[f"{k}_present"] = bool(a[i]) if i < len(a) else False
+            # legacy keys（下游既有欄位）
+            row["bass_present"] = row.get("bass_present", False)
+            row["drums_present"] = row.get("drums_present", False)
+            row["vocal_present"] = row.get("vocals_present", False)
+            matrix.append(row)
+        events = [dict(e, measure=measure_map[e["bar"]].get("measure", e["bar"] + 1)) for e in res["events"]]
+        with open(json_path, "w", encoding="utf-8") as f:
+            json.dump({"instrument_presence": matrix, "events": events, "sections": res["summary"],
+                       "labels": res["labels"], "levels_db": res["levels"], "method": "stem_based"},
+                      f, ensure_ascii=False, indent=2)
+        blackboard.set_val("instrument_matrix", matrix)
+        blackboard.set_val("instrument_presence_json", json_path)
+        blackboard.set_val("instrument_events", events)
+        blackboard.set_val("section_instrument_summary", res["summary"])
+        print(f"[BT Node: {self.name}] Stem-based presence: {len(act)} parts, {len(events)} in/out events -> {json_path}.")
         return NodeStatus.SUCCESS
 
 
 class HybridPitchNode(BaseNode):
-    """Dual Pitch Fusion & Outlier Filtering Node producing quantized vocal lead MIDI."""
+    """主唱音高曲線 → 拍格量化旋律 MIDI。
+
+    讀 `CREPEPitchNode` 產出的 `pitch_contour.json`（或 blackboard `pitch_contour`），以 `beats` / `refined_beats`
+    每拍切 4 格量化（`pgm_craft.melody_quantize`）。沒有音高曲線或拍點時輸出空 MIDI 並在
+    `vocal_lead_quantized_status` 標示原因，不產生任何假音符（2026-12-11 之前此節點固定輸出一個 A4）。
+    """
     required_keys = ["audio_path"]
-    optional_keys = ["output_dir", "beats", "y", "sr"]
-    output_keys = ["vocal_lead_quantized_midi"]
+    optional_keys = ["output_dir", "beats", "refined_beats", "pitch_contour_json", "pitch_contour", "y", "sr"]
+    output_keys = ["vocal_lead_quantized_midi", "vocal_lead_quantized_status", "vocal_lead_notes"]
+
+    SUBDIVISIONS = 4
 
     def __init__(self):
         super().__init__("HybridPitchNode")
 
+    def _contour(self, blackboard: Blackboard) -> list:
+        contour = blackboard.get_val("pitch_contour")
+        if contour:
+            return list(contour)
+        path = blackboard.get_val("pitch_contour_json")
+        if path and os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as f:
+                return json.load(f).get("pitch_contour", [])
+        return []
+
     def execute(self, blackboard: Blackboard) -> NodeStatus:
-        audio_path = blackboard.get_val("audio_path")
+        from pgm_craft.band_chart import mean_interval_bpm
+        from pgm_craft.melody_quantize import beat_times_from, quantize_contour, write_quantized_midi
         output_dir = blackboard.get_val("output_dir", "outputs")
         os.makedirs(output_dir, exist_ok=True)
         midi_path = os.path.join(output_dir, "vocal_lead_quantized.mid")
 
+        beats_src = blackboard.get_val("refined_beats")
+        if beats_src is None or len(beats_src) == 0:
+            beats_src = blackboard.get_val("beats")
+        beat_times = beat_times_from(beats_src)
+        contour = []
         try:
-            import mido
-            mid = mido.MidiFile()
-            track = mido.MidiTrack()
-            mid.tracks.append(track)
-            track.append(mido.MetaMessage('track_name', name='Vocal Lead Quantized'))
-
-            beats = blackboard.get_val("beats")
-            if beats is not None and len(beats) > 1:
-                ticks_per_beat = 480
-                mid.ticks_per_beat = ticks_per_beat
-
-                note_midi = 69
-                duration_ticks = 480
-                track.append(mido.Message('note_on', note=note_midi, velocity=90, time=0))
-                track.append(mido.Message('note_off', note=note_midi, velocity=0, time=duration_ticks))
-            else:
-                track.append(mido.Message('note_on', note=60, velocity=80, time=0))
-                track.append(mido.Message('note_off', note=60, velocity=0, time=480))
-
-            mid.save(midi_path)
+            contour = self._contour(blackboard)
         except Exception as exc:
-            print(f"[BT Node: {self.name}] Error synthesizing hybrid MIDI ({exc}).")
+            print(f"[BT Node: {self.name}] Cannot read pitch contour ({exc}).")
 
+        if len(beat_times) < 2:
+            status, notes = "NO_BEATS", []
+        elif not contour:
+            status, notes = "NO_PITCH_CONTOUR", []
+        else:
+            notes = quantize_contour(contour, beat_times, subdivisions=self.SUBDIVISIONS)
+            status = "OK" if notes else "NO_VOICED_NOTES"
+
+        try:
+            write_quantized_midi(notes, midi_path, mean_interval_bpm(beat_times) if len(beat_times) > 1 else 120.0,
+                                 subdivisions=self.SUBDIVISIONS)
+        except Exception as exc:
+            print(f"[BT Node: {self.name}] Error writing quantized MIDI ({exc}).")
+            status = f"WRITE_ERROR ({exc})"
+
+        if status != "OK":
+            blackboard.record_degradation(self.name, status, "empty_midi")
         blackboard.set_val("vocal_lead_quantized_midi", midi_path)
-        print(f"[BT Node: {self.name}] Exported quantized vocal lead MIDI to {midi_path}.")
+        blackboard.set_val("vocal_lead_quantized_status", status)
+        blackboard.set_val("vocal_lead_notes", notes)
+        print(f"[BT Node: {self.name}] Quantized vocal lead: {len(notes)} notes ({status}) -> {midi_path}.")
         return NodeStatus.SUCCESS
 
 

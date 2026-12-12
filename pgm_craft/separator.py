@@ -10,6 +10,78 @@ import os
 import shutil
 from pgm_craft.enhancer import AudioEnhancerEngine
 from pgm_craft.determinism import reseed_for_inference
+from pgm_craft.audio_io import load_audio as _load_audio
+from pgm_craft.degradations import report as _report_degradation
+
+# ── 分軌模式與跨節點／跨執行的快取（2026-12-11）────────────────────────────
+# PGM_STEM_MODE=fast（預設）：4 軌用 htdemucs，整首只分一次；鼓、貝斯步驟若收到前一步合成的
+#   殘餘混音（instrumental / no_drums），直接沿用原始輸入的分軌結果。
+# PGM_STEM_MODE=quality：4 軌用 htdemucs_ft（4 模型組合），逐層剝離（每步重新分離），原本的行為。
+# CPU 實測 30 秒片段：htdemucs 44.5 s、htdemucs_ft 312.8 s。
+# 磁碟快取：依檔案內容 SHA-1 與模型名存於 PGM_STEM_CACHE_DIR（預設 cache/stems），
+#   PGM_STEM_CACHE=0 停用。
+_DERIVED_FROM: dict = {}      # 由分軌合成的殘餘混音絕對路徑 → 原始輸入絕對路徑
+_SHARED_DEMUCS_CACHE: dict = {}  # (原始絕對路徑, 檔案大小, 模型名) → {stem: wav 路徑}
+
+
+def stem_mode() -> str:
+    m = os.environ.get("PGM_STEM_MODE", "fast").strip().lower()
+    return "quality" if m == "quality" else "fast"
+
+
+def four_stem_model() -> str:
+    return "htdemucs_ft" if stem_mode() == "quality" else "htdemucs"
+
+
+def _resolve_source(audio_path: str) -> str:
+    """fast 模式下，把殘餘混音追溯回最初被分離的原始輸入。"""
+    p = os.path.abspath(audio_path)
+    if stem_mode() != "fast":
+        return audio_path
+    seen = set()
+    while p in _DERIVED_FROM and p not in seen:
+        seen.add(p)
+        p = _DERIVED_FROM[p]
+    return p
+
+
+def _register_derived(residual_path: str, source_path: str) -> None:
+    _DERIVED_FROM[os.path.abspath(residual_path)] = os.path.abspath(source_path)
+
+
+def alias_derived(new_path: str, old_path: str) -> None:
+    """節點把殘餘混音搬移／複製到新路徑時呼叫，讓 fast 模式的追溯紀錄跟著新路徑。"""
+    old = os.path.abspath(old_path)
+    if old in _DERIVED_FROM:
+        _DERIVED_FROM[os.path.abspath(new_path)] = _DERIVED_FROM[old]
+
+
+def _file_sha1(path: str) -> str:
+    import hashlib
+    h = hashlib.sha1()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _stem_cache_dir(audio_path: str, model_name: str):
+    if os.environ.get("PGM_STEM_CACHE", "1").strip() == "0" or not os.path.exists(audio_path):
+        return None
+    root = os.environ.get("PGM_STEM_CACHE_DIR", os.path.join("cache", "stems"))
+    return os.path.join(root, f"{_file_sha1(audio_path)}_{model_name}")
+
+
+def _copy_stems(paths: dict, output_dir: str) -> dict:
+    """把快取中的分軌複製到本次的輸出資料夾（下游節點預期檔案在自己的資料夾內）。"""
+    os.makedirs(output_dir, exist_ok=True)
+    out = {}
+    for name, src in paths.items():
+        dst = os.path.join(output_dir, f"{name}.wav")
+        if os.path.abspath(src) != os.path.abspath(dst):
+            shutil.copyfile(src, dst)
+        out[name] = dst
+    return out
 
 SOTA_MODEL_REGISTRY = {
     "4stem": {"name": "HTDemucs v4 (4-Stem)", "model_file": "htdemucs_ft", "input_prerequisite": "general_audio"},
@@ -51,7 +123,7 @@ class StemInputGuardAdapter:
             raise FileNotFoundError(f"音訊檔案不存在: {audio_path}")
 
         # 讀取 Raw 音訊
-        y, sr = librosa.load(audio_path, sr=None, mono=False)
+        y, sr = _load_audio(audio_path, sr=None, mono=False)
 
         # 1. 採樣率適配 (Resampling)
         if sr != target_sr:
@@ -142,13 +214,32 @@ class CascadedStemSeparator:
                 print(f"[Demucs Cache Guard] 🎯 命中 {model_name} 模型推理快取，0 秒立即複用！")
                 return {k: v for k, v in cached_paths.items() if k in target_names}
 
+        shared_key = (abs_path, file_size, model_name)
+        hit = _SHARED_DEMUCS_CACHE.get(shared_key)
+        if hit and all(os.path.exists(p) for p in hit.values()):
+            print(f"[Demucs Cache Guard] 🎯 命中 {model_name} 跨節點快取，直接複用")
+            paths = _copy_stems(hit, output_dir)
+            self._demucs_cache[cache_key] = paths
+            return {k: v for k, v in paths.items() if k in target_names}
+        disk_dir = _stem_cache_dir(audio_path, model_name)
+        if disk_dir and os.path.isdir(disk_dir):
+            cached = {os.path.splitext(f)[0]: os.path.join(disk_dir, f) for f in os.listdir(disk_dir) if f.endswith(".wav")}
+            if cached and set(target_names) <= set(cached):
+                print(f"[Demucs Cache Guard] 💾 命中 {model_name} 磁碟快取：{disk_dir}")
+                _SHARED_DEMUCS_CACHE[shared_key] = cached
+                paths = _copy_stems(cached, output_dir)
+                self._demucs_cache[cache_key] = paths
+                return {k: v for k, v in paths.items() if k in target_names}
+
+        from pgm_craft.runtime_flags import ensure_heavy_models_allowed
+        ensure_heavy_models_allowed("Demucs")
         import torch, librosa, soundfile as sf, numpy as np
         from demucs.apply import apply_model
         from demucs.pretrained import get_model
 
         model = get_model(model_name)
         model.eval()
-        wav_raw, sr = librosa.load(audio_path, sr=model.samplerate, mono=False)
+        wav_raw, sr = _load_audio(audio_path, sr=model.samplerate, mono=False)
         if wav_raw.ndim == 1:
             wav_raw = np.stack([wav_raw, wav_raw])
         wav = torch.from_numpy(wav_raw).float().unsqueeze(0)
@@ -173,6 +264,14 @@ class CascadedStemSeparator:
             paths[name] = p
 
         self._demucs_cache[cache_key] = paths
+        _SHARED_DEMUCS_CACHE[shared_key] = dict(paths)
+        if disk_dir:
+            try:
+                os.makedirs(disk_dir, exist_ok=True)
+                for name, p in paths.items():
+                    shutil.copyfile(p, os.path.join(disk_dir, f"{name}.wav"))
+            except OSError as e:
+                print(f"[Demucs Cache Guard] 磁碟快取寫入失敗（不影響結果）：{e}")
         return {k: v for k, v in paths.items() if k in target_names}
 
     def separate_general_4stems(self, audio_path, output_dir, enable_enhancement=True):
@@ -184,7 +283,7 @@ class CascadedStemSeparator:
         other_path = os.path.join(output_dir, "other.wav")
 
         try:
-            paths = self._demucs_separate(audio_path, output_dir, "htdemucs_ft",
+            paths = self._demucs_separate(_resolve_source(audio_path), output_dir, four_stem_model(),
                                           {"vocals", "drums", "bass", "other"})
             vocal_path = paths.get("vocals", vocal_path)
             drums_path = paths.get("drums", drums_path)
@@ -192,8 +291,9 @@ class CascadedStemSeparator:
             other_path = paths.get("other", other_path)
         except Exception as e:
             print(f"[4-Stem Demucs Fallback] {e} — 改用 HPSS DSP 降級分離")
+            _report_degradation("separator.4stem", e, "hpss_dsp")
             import librosa, soundfile as sf, numpy as np
-            y, sr = librosa.load(audio_path, sr=44100, mono=False)
+            y, sr = _load_audio(audio_path, sr=44100, mono=False)
             if y.ndim == 1: y = np.stack([y, y])
             y_harm, y_perc = librosa.effects.hpss(y[0])
             sf.write(vocal_path, y_harm.astype(np.float32), sr)
@@ -228,8 +328,9 @@ class CascadedStemSeparator:
             other_path  = paths.get("other",   other_path)
         except Exception as e:
             print(f"[6-Stem Demucs Fallback] {e} — 改用 htdemucs_ft 4-stem 降級")
+            _report_degradation("separator.6stem", e, "htdemucs_ft_4stem")
             try:
-                paths = self._demucs_separate(audio_path, output_dir, "htdemucs_ft",
+                paths = self._demucs_separate(_resolve_source(audio_path), output_dir, four_stem_model(),
                                               {"vocals", "drums", "bass", "other"})
                 vocal_path = paths.get("vocals", vocal_path)
                 drums_path = paths.get("drums",  drums_path)
@@ -239,8 +340,9 @@ class CascadedStemSeparator:
                 other_path = paths.get("other", other_path)
             except Exception as e2:
                 print(f"[6-Stem DSP Fallback] {e2} — 改用 HPSS DSP 最終降級")
+                _report_degradation("separator.6stem", e2, "hpss_dsp")
                 import librosa, soundfile as sf, numpy as np
-                y, sr = librosa.load(audio_path, sr=44100, mono=True)
+                y, sr = _load_audio(audio_path, sr=44100, mono=True)
                 y_harm, y_perc = librosa.effects.hpss(y)
                 sf.write(vocal_path,  y_harm.astype(np.float32), sr)
                 sf.write(drums_path,  y_perc.astype(np.float32), sr)
@@ -276,7 +378,7 @@ class CascadedStemSeparator:
             import numpy as np
             from scipy.signal import butter, filtfilt
 
-            y, sr = librosa.load(target_input, sr=22050, mono=True)
+            y, sr = _load_audio(target_input, sr=22050, mono=True)
             # Presence Early Exit Guard: RMS 能量 < 0.001 (-60dB / -40dB 接近靜音)
             rms = float(np.sqrt(np.mean(y ** 2))) if len(y) > 0 else 0.0
             if rms < 0.001:
@@ -326,7 +428,7 @@ class CascadedStemSeparator:
         try:
             import librosa
             import numpy as np
-            y, sr = librosa.load(target_input, sr=22050, mono=True)
+            y, sr = _load_audio(target_input, sr=22050, mono=True)
             rms = float(np.sqrt(np.mean(y ** 2))) if len(y) > 0 else 0.0
             if rms < 0.001:
                 print(f"[Presence Early Exit Guard] 🛡️ 貝斯軌能量低於門檻 (RMS={rms:.6f} < 0.001)，早停跳過 Bass 細分。")
@@ -360,7 +462,7 @@ class CascadedStemSeparator:
         vocal_path = os.path.join(output_dir, "vocals.wav")
         inst_path  = os.path.join(output_dir, "instrumental.wav")
         try:
-            paths = self._demucs_separate(audio_path, output_dir, "htdemucs_ft",
+            paths = self._demucs_separate(_resolve_source(audio_path), output_dir, four_stem_model(),
                                           {"vocals", "bass", "drums", "other"})
             vocal_path = paths.get("vocals", vocal_path)
             # 伴奏 = bass + drums + other 相加
@@ -371,14 +473,16 @@ class CascadedStemSeparator:
                 inst_arr = sum(arrays)
                 sr = sf.read(stems[0])[1]
                 sf.write(inst_path, inst_arr.astype(np.float32), sr)
+                _register_derived(inst_path, _resolve_source(audio_path))
                 print(f"[Demucs Vocals] ✅ 人聲分離完成，伴奏已合成 instrumental.wav")
             else:
                 shutil.copyfile(audio_path, inst_path)
         except Exception as e:
             print(f"[Vocals Demucs Fallback] {e} — 改用 HPSS 諧波分離")
+            _report_degradation("separator.vocals", e, "hpss_harmonic")
             try:
                 import librosa, soundfile as sf, numpy as np
-                y, sr = librosa.load(audio_path, sr=22050, mono=True)
+                y, sr = _load_audio(audio_path, sr=22050, mono=True)
                 y_harm, y_perc = librosa.effects.hpss(y)
                 sf.write(vocal_path, y_harm.astype(np.float32), sr)
                 sf.write(inst_path,  y_perc.astype(np.float32), sr)
@@ -393,7 +497,7 @@ class CascadedStemSeparator:
         drums_path    = os.path.join(output_dir, "drums.wav")
         no_drums_path = os.path.join(output_dir, "no_drums.wav")
         try:
-            paths = self._demucs_separate(audio_path, output_dir, "htdemucs_ft",
+            paths = self._demucs_separate(_resolve_source(audio_path), output_dir, four_stem_model(),
                                           {"drums", "bass", "other", "vocals"})
             drums_path = paths.get("drums", drums_path)
             # no_drums = bass + other + vocals 合成
@@ -404,14 +508,16 @@ class CascadedStemSeparator:
                 mix = sum(arrays)
                 sr_val = sf.read(paths[residual_keys[0]])[1]
                 sf.write(no_drums_path, mix.astype(np.float32), sr_val)
-                print(f"[Demucs Drums] ✅ 鼓組分離完成 (HTDemucs ft)")
+                _register_derived(no_drums_path, _resolve_source(audio_path))
+                print(f"[Demucs Drums] ✅ 鼓組分離完成 ({four_stem_model()}, {stem_mode()})")
             else:
                 shutil.copyfile(audio_path, no_drums_path)
         except Exception as e:
             print(f"[Drums Demucs Fallback] {e} — 改用 HPSS 降級分離")
+            _report_degradation("separator.drums", e, "hpss_percussive")
             try:
                 import librosa, soundfile as sf, numpy as np
-                y, sr = librosa.load(audio_path, sr=22050, mono=True)
+                y, sr = _load_audio(audio_path, sr=22050, mono=True)
                 y_harm, y_perc = librosa.effects.hpss(y)
                 sf.write(drums_path,    y_perc.astype(np.float32), sr)
                 sf.write(no_drums_path, y_harm.astype(np.float32), sr)
@@ -426,7 +532,7 @@ class CascadedStemSeparator:
         bass_path  = os.path.join(output_dir, "bass.wav")
         other_path = os.path.join(output_dir, "other.wav")
         try:
-            paths = self._demucs_separate(audio_path, output_dir, "htdemucs_ft",
+            paths = self._demucs_separate(_resolve_source(audio_path), output_dir, four_stem_model(),
                                           {"bass", "drums", "other", "vocals"})
             bass_path = paths.get("bass", bass_path)
             # other = drums + other + vocals 合成
@@ -437,15 +543,17 @@ class CascadedStemSeparator:
                 mix = sum(arrays)
                 sr_val = sf.read(paths[residual_keys[0]])[1]
                 sf.write(other_path, mix.astype(np.float32), sr_val)
-                print(f"[Demucs Bass] ✅ 貝斯分離完成 (HTDemucs ft)")
+                _register_derived(other_path, _resolve_source(audio_path))
+                print(f"[Demucs Bass] ✅ 貝斯分離完成 ({four_stem_model()}, {stem_mode()})")
             else:
                 shutil.copyfile(audio_path, other_path)
         except Exception as e:
             print(f"[Bass Demucs Fallback] {e} — 改用低通濾波器降級分離")
+            _report_degradation("separator.bass", e, "lowpass_filter")
             try:
                 import librosa, soundfile as sf, numpy as np
                 from scipy.signal import butter, filtfilt
-                y, sr = librosa.load(audio_path, sr=22050, mono=True)
+                y, sr = _load_audio(audio_path, sr=22050, mono=True)
                 b, a = butter(4, 250.0 / (sr / 2.0), btype='low')
                 y_bass = filtfilt(b, a, y)
                 sf.write(bass_path,  y_bass.astype(np.float32), sr)
@@ -487,6 +595,7 @@ class CascadedStemSeparator:
                 shutil.copyfile(standardized_input, no_guitar_path)  # Pass 159: target_input 未定義，改為 standardized_input
         except Exception as e:
             print(f"[Guitar Demucs Fallback] {e} — 降級為複製伴奏")
+            _report_degradation("separator.guitar", e, "copy_of_accompaniment")
             shutil.copyfile(standardized_input, guitar_path)     # Pass 159: 同上
             shutil.copyfile(standardized_input, no_guitar_path)  # Pass 159: 同上
         return guitar_path, no_guitar_path
@@ -521,6 +630,7 @@ class CascadedStemSeparator:
                 shutil.copyfile(standardized_input, no_piano_path)
         except Exception as e:
             print(f"[Piano Demucs Fallback] {e} — 降級為複製伴奏")
+            _report_degradation("separator.piano", e, "copy_of_accompaniment")
             shutil.copyfile(standardized_input, piano_path)
             shutil.copyfile(standardized_input, no_piano_path)
         return piano_path, no_piano_path
@@ -705,7 +815,7 @@ class CascadedStemSeparator:
             import librosa, soundfile as sf, numpy as np
             from scipy.signal import butter, filtfilt
 
-            y, sr = librosa.load(audio_path, sr=22050, mono=True)
+            y, sr = _load_audio(audio_path, sr=22050, mono=True)
             nyq = sr / 2.0
             # 觀眾尖叫與歡呼主要集中在 1.5kHz - 7.5kHz 頻段
             b_c, a_c = butter(4, [1500.0 / nyq, 7500.0 / nyq], btype='band')
@@ -729,7 +839,7 @@ class CascadedStemSeparator:
         try:
             import librosa, soundfile as sf, numpy as np
 
-            y, sr = librosa.load(audio_path, sr=22050, mono=True)
+            y, sr = _load_audio(audio_path, sr=22050, mono=True)
             # 取開頭前 8 秒，並加強人聲語音頻段 (300Hz - 3.4kHz)
             max_samples = min(len(y), int(sr * 8.0))
             y_head = y[:max_samples]
@@ -755,7 +865,7 @@ class CascadedStemSeparator:
             import librosa, soundfile as sf, numpy as np
             from scipy.signal import butter, filtfilt
 
-            y, sr = librosa.load(audio_path, sr=22050, mono=True)
+            y, sr = _load_audio(audio_path, sr=22050, mono=True)
             nyq = sr / 2.0
             # 拍手聲響指高頻脈衝 > 3.0kHz
             b_p, a_p = butter(4, 3000.0 / nyq, btype='high')
@@ -816,7 +926,7 @@ class PeelCoreTrioStemSeparator(CascadedStemSeparator):
 
         scores = {"guitar": 0.0, "piano": 0.0, "strings": 0.0}
         try:
-            y, sr = librosa.load(audio_path, sr=22050, mono=True, duration=30.0)
+            y, sr = _load_audio(audio_path, sr=22050, mono=True, duration=30.0)
             if len(y) == 0:
                 return scores
 
@@ -902,7 +1012,7 @@ class PeelCoreTrioStemSeparator(CascadedStemSeparator):
         import numpy as np, librosa
         scores = {"organ": 0.0, "sub_bass_808": 0.0, "glockenspiel": 0.0}
         try:
-            y, sr = librosa.load(audio_path, sr=22050, mono=True, duration=30.0)
+            y, sr = _load_audio(audio_path, sr=22050, mono=True, duration=30.0)
             if len(y) == 0:
                 return scores
             stft = np.abs(librosa.stft(y))
@@ -950,7 +1060,7 @@ class PeelCoreTrioStemSeparator(CascadedStemSeparator):
         import numpy as np, librosa
         scores = {"synth_pads": 0.0, "brass": 0.0, "saxophone": 0.0, "accordion": 0.0}
         try:
-            y, sr = librosa.load(audio_path, sr=22050, mono=True, duration=30.0)
+            y, sr = _load_audio(audio_path, sr=22050, mono=True, duration=30.0)
             if len(y) == 0:
                 return scores
             stft = np.abs(librosa.stft(y))
@@ -987,32 +1097,66 @@ class PeelCoreTrioStemSeparator(CascadedStemSeparator):
         extracted_results["final_residual"] = current_residual
         return extracted_results
 
-    def probe_clap_semantic_similarity(self, audio_path, prompts=None):
-        """CLAP 語意相似度探測 (預設對應 Tier-3 prompts)"""
-        import numpy as np, librosa
-        if prompts is None:
-            prompts = ["synth pads", "brass section", "saxophone", "accordion"]
+    last_probe_method = "none"
 
+    def spectral_presence_heuristic(self, audio_path):
+        """頻譜存在度啟發式（**不是 CLAP**，不看任何文字描述）：能量 × 0.15 + (1 − 頻譜平坦度) × 0.3，截到 0–1。"""
+        import numpy as np, librosa
         try:
-            y, sr = librosa.load(audio_path, sr=22050, mono=True, duration=15.0)
+            y, sr = _load_audio(audio_path, sr=22050, mono=True, duration=15.0)
             if len(y) == 0:
                 return 0.0
-            # 模擬 CLAP 語意相似度計算：綜合高階頻譜特徵與能量
             stft = np.abs(librosa.stft(y))
             spectral_flatness = float(np.mean(librosa.feature.spectral_flatness(y=y)))
             energy = float(np.mean(stft))
-            sim = min(1.0, max(0.0, energy * 0.15 + (1.0 - spectral_flatness) * 0.3))
-            return sim
+            return min(1.0, max(0.0, energy * 0.15 + (1.0 - spectral_flatness) * 0.3))
         except Exception as e:
-            print(f"[CLAPProbe Warning] {e}")
+            print(f"[SpectralPresence Warning] {e}")
             return 0.0
+
+    def _laion_clap_similarity(self, audio_path, prompts):
+        """若安裝 laion_clap，回傳音訊與各文字描述 embedding 的最大 cosine 相似度；否則 None。"""
+        try:
+            import laion_clap  # pyright: ignore[reportMissingImports]
+            import numpy as np
+        except Exception:
+            return None
+        try:
+            if getattr(self, "_clap_model", None) is None:
+                model = laion_clap.CLAP_Module(enable_fusion=False)
+                model.load_ckpt()
+                self._clap_model = model
+            a = self._clap_model.get_audio_embedding_from_filelist(x=[audio_path], use_tensor=False)[0]
+            t = self._clap_model.get_text_embedding(list(prompts), use_tensor=False)
+            a = a / (np.linalg.norm(a) + 1e-9)
+            t = t / (np.linalg.norm(t, axis=1, keepdims=True) + 1e-9)
+            return float(np.max(t @ a))
+        except Exception as e:
+            print(f"[CLAPProbe Warning] laion_clap failed ({e}); falling back to spectral heuristic.")
+            return None
+
+    def probe_clap_semantic_similarity(self, audio_path, prompts=None):
+        """殘音軌與 Tier-3 樂器描述的相似度。
+
+        有安裝 laion_clap 時為真正的 CLAP（音訊-文字 embedding cosine，`last_probe_method="laion_clap"`）；
+        否則退回 `spectral_presence_heuristic`（`last_probe_method="spectral_heuristic"`，與文字描述無關）。
+        注意：兩種分數尺度不同，門檻需以真值另外校正。
+        """
+        if prompts is None:
+            prompts = ["synth pads", "brass section", "saxophone", "accordion"]
+        sim = self._laion_clap_similarity(audio_path, prompts)
+        if sim is not None:
+            self.last_probe_method = "laion_clap"
+            return sim
+        self.last_probe_method = "spectral_heuristic"
+        return self.spectral_presence_heuristic(audio_path)
 
     def check_formant_distortion(self, orig_path, residual_path):
         """計算減算前後殘音軌之 Formant 變形與頻譜破壞率 (0.0 ~ 1.0)"""
         import numpy as np, librosa
         try:
-            y_orig, sr = librosa.load(orig_path, sr=22050, mono=True, duration=15.0)
-            y_res, _ = librosa.load(residual_path, sr=22050, mono=True, duration=15.0)
+            y_orig, sr = _load_audio(orig_path, sr=22050, mono=True, duration=15.0)
+            y_res, _ = _load_audio(residual_path, sr=22050, mono=True, duration=15.0)
             min_len = min(len(y_orig), len(y_res))
             if min_len == 0:
                 return 0.0

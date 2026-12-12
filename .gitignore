@@ -79,3 +79,6 @@ stems/
 .DS_Store
 # Added by code-review-graph
 .code-review-graph/
+
+# 分軌與分析快取（pgm_craft.separator 磁碟快取、Blackboard.set_cached_artifact）
+cache/

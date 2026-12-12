@@ -1,6 +1,7 @@
 """
 PGMCraft Behavior Tree Workflow Builder & FSM Runner.
 """
+import os
 
 from pgm_craft.workflow.nodes import SequenceNode, ParallelNode, Blackboard, NodeStatus
 from pgm_craft.workflow.input_acquisition_bt import build_input_acquisition_tree
@@ -22,6 +23,15 @@ from pgm_craft.workflow.audio_nodes import (
     VoiceSplitMIDIExportNode
 )
 
+
+def _ai_workers() -> int:
+    # 2026-12-12：AI 節點（basic-pitch／torchcrepe／whisper）各自會用滿 CPU 執行緒，同時跑互搶，
+    # 實測依序 100 s、併行 233 s 且記憶體峰值疊加；預設一次跑一個，PGM_AI_WORKERS 可調回。
+    try:
+        return max(1, int(os.environ.get("PGM_AI_WORKERS", "1")))
+    except ValueError:
+        return 1
+
 def build_full_pipeline_tree():
     """
     Constructs the Master Behavior Tree incorporating:
@@ -38,7 +48,8 @@ def build_full_pipeline_tree():
         CREPEPitchNode(),
         InstrumentPresenceNode(),
         PodcastSpeechNode(),
-    ], success_threshold=1)   # 至少有一個成功即繼續（含 graceful fallback 節點）
+    ], success_threshold=1,   # 至少有一個成功即繼續（含 graceful fallback 節點）
+       max_workers=_ai_workers())
 
     root_sequence = SequenceNode("PGMFullPipelineRoot", [
         build_input_acquisition_tree(),  # Stage 0: 下載/驗證 + 專案資料夾建立
@@ -93,7 +104,7 @@ def build_master_pipeline_tree(target_stage: str = "full"):
         CREPEPitchNode(),
         InstrumentPresenceNode(),
         PodcastSpeechNode(),
-    ], success_threshold=1)
+    ], success_threshold=1, max_workers=_ai_workers())
 
     stage_nodes.extend([
         build_export_tree(), # Stage 5

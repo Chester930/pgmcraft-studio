@@ -27,6 +27,7 @@ from pathlib import Path
 from pgm_craft.workflow.nodes import BaseNode, NodeStatus, Blackboard
 from pgm_craft.workflow.nodes import SequenceNode, FallbackNode
 from pgm_craft.workflow.downloaders import URLDownloaderDispatcher
+from pgm_craft.audio_io import load_audio as _load_audio
 
 
 SUPPORTED_AUDIO_EXTENSIONS = {".wav", ".mp3", ".flac", ".m4a", ".aac", ".ogg", ".opus"}
@@ -274,7 +275,7 @@ class NormalizeToProjectWAVNode(BaseNode):
             try:
                 import librosa
                 import soundfile as sf
-                y, _ = librosa.load(raw, sr=self.target_sr, mono=False)
+                y, _ = _load_audio(raw, sr=self.target_sr, mono=False)
                 if y.ndim == 1:
                     y = y[None, :]
                 sf.write(out_wav, y.T, self.target_sr, subtype="PCM_16")
