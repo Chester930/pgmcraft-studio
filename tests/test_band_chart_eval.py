@@ -2,11 +2,19 @@
 Unit tests for pgm_craft.band_chart_eval（mir_eval 包裝與樂團譜真值評估）。
 """
 
+import importlib.util
 import json
 import os
 import tempfile
 
+import pytest
+
 from pgm_craft import band_chart_eval as ev
+
+# mir_eval 是選用套件（requirements-optional.txt），CI 未安裝時跳過依賴它的測試
+needs_mir_eval = pytest.mark.skipif(
+    importlib.util.find_spec("mir_eval") is None, reason="mir_eval 未安裝（選用套件）"
+)
 
 
 def test_to_harte():
@@ -20,6 +28,7 @@ def test_to_harte():
     assert ev.to_harte(None) == "N"
 
 
+@needs_mir_eval
 def test_eval_sections_perfect_and_off():
     ref = [0.0, 10.0, 20.0, 30.0]
     assert ev.eval_sections(ref, ref, 40.0)["f@0.5s"] == 1.0
@@ -27,6 +36,7 @@ def test_eval_sections_perfect_and_off():
     assert off["f@0.5s"] == 0.0 and off["f@3s"] == 1.0
 
 
+@needs_mir_eval
 def test_eval_chords_root_vs_majmin():
     ref = [{"start": 0, "end": 2, "chord": "C"}, {"start": 2, "end": 4, "chord": "Am"}]
     est = [{"start": 0, "end": 2, "chord": "C:maj"}, {"start": 2, "end": 4, "chord": "A"}]
@@ -49,6 +59,7 @@ def test_eval_instrument_events():
     assert res == {"precision": 0.5, "recall": 0.5, "f": 0.5}
 
 
+@needs_mir_eval
 def test_evaluate_against_golden():
     gold = {"end_time": 20.0, "sections": [{"start": 0.0, "label": "In"}, {"start": 8.0, "label": "A1"}],
             "chords": [{"start": 0.0, "end": 20.0, "chord": "C"}],
