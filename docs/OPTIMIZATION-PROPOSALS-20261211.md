@@ -324,5 +324,9 @@ B 候選距上一拍過近／過遠時以「上一拍＋拍距」慣性推算，
 ### 7.4 仍待處理
 - **段落偏少**（三首皆少於草稿），±1 小節 F 0.59–0.78。
 - **轉調**：12_santian 是否真有轉調需真值確認；13_weixiao 轉調點系統性晚 3–5 小節。
-- **全曲主調 `estimated_key` 仍用舊的範本比對**：12_santian 報 D Major（逐段為 G）、13_weixiao 報 D# Major（逐段為 Gb），應改以逐段調性為準。
 - 13_weixiao 拍子從 8.2 s 才開始（Beat This 從 0.4 s），前奏約 4 小節缺拍。
+
+### 7.5 修正：全曲主調改以逐段調性為準
+`KeyChangeNode` 算出逐段調性後，以開頭的調號覆寫 `estimated_key`（一律大調名稱，與逐段調性同一套寫法），
+原範本比對結果另存 `estimated_key_template`。離線驗證：05_haikuo F→F、12_santian D→G、13_weixiao D#→Gb，三首皆與草稿一致。
+不做大小調判斷：13_weixiao 的 Gb 段 Ebm 17 次、Gb 5 次，靠和弦次數會誤判為 Eb 小調。

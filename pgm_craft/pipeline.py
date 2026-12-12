@@ -227,6 +227,7 @@ class PGMCraftEngine:
             "chord_progression": chords,
             # 2026-12-12：逐段調性與這幾輪新增節點的判斷紀錄寫進報告（原本只留在 blackboard）
             "key_changes": blackboard.get_val("key_changes", []),
+            "estimated_key_template": blackboard.get_val("estimated_key_template"),
             "chord_source": blackboard.get_val("chord_source"),
             "downbeat_phase_report": blackboard.get_val("downbeat_phase_report"),
             "harmonic_silence_gate_report": blackboard.get_val("harmonic_silence_gate_report"),
