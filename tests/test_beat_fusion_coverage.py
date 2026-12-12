@@ -56,3 +56,20 @@ def test_full_coverage_track_a_unchanged():
     out, rep = _run(a, b)
     assert len(out) == len(a) and np.allclose(out[:, 0], a[:, 0])
     assert rep["filled_outside_track_a"] == {"leading": 0, "trailing": 0, "gaps": 0}
+
+
+def test_low_energy_track_a_does_not_drift_beyond_audio():
+    """13_weixiao 實例：A 軌整首能量都低於門檻、拍距偏密；原本用「上一拍＋拍距」慣性推算，
+    誤差累積後拍子排到 322 s（音檔只有 264 s），中間一大段反而沒有拍子。"""
+    dur = 30.0
+    a = np.column_stack([np.arange(0.0, dur, 0.37), np.ones(len(np.arange(0.0, dur, 0.37)))])
+    b = _grid(0.0, dur - 0.5)
+    bb = Blackboard()
+    bb.set_val("beats_rhythm", a)
+    bb.set_val("beats_inst", b)
+    bb.set_val("y_rhythm", np.zeros(int(dur * SR)))         # A 軌整首靜音
+    bb.set_val("sr_rhythm", SR)
+    assert BeatFusionArbitratorNode().run(bb) == NodeStatus.SUCCESS
+    out = np.asarray(bb["beats"])
+    assert out[-1, 0] <= dur
+    assert np.allclose(out[:, 0], b[:, 0])                  # 整段改用 B 軌的實際拍子
