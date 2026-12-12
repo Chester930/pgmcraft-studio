@@ -235,7 +235,9 @@ CPU 實測 30 秒片段：htdemucs 44.5 s、htdemucs_ft 312.8 s（約 7 倍；De
 | ft 逐層剝離 | 6720 s | CLAP |
 | fast 冷啟動（鼓步驟未命中快取，已修正，未重跑驗證） | 1700 s | CLAP |
 | fast 磁碟快取命中 | 445 s | CLAP |
+| **fast 冷啟動（修正後，AI 依序；2026-12-12 實測）** | **794 s** | CLAP |
 
 - 冷啟動鼓步驟重分原因：`SeparateVocalsNode` 把 instrumental 搬到 `stems/` 根目錄，路徑改變後追溯失效；以 `separator.alias_derived` 修正。修正後的實歌冷啟動因系統記憶體不足被中止，尚未驗證。
 - **AI 分析群組**（BasicPitch／CREPE／InstrumentPresence／Whisper）原本併行執行：流程中 233 s；單獨依序執行僅 100 s（17／41／1.5／41 s）。各模型都會用滿 CPU 執行緒，併行互搶且記憶體峰值疊加。改為預設依序（`PGM_AI_WORKERS`，預設 1）。
 - 快取命中後剩餘的較大項目：拍手／彈指事件擷取 35 s（全長 HPSS；輸出只寫入 `stems/events/` 供下載，分析流程未使用）、節拍追蹤 55 s、音質檢查 23 s。
+- 2026-12-12 修正後冷啟動實測 794 s：Demucs 只跑一次（人聲步驟 414 s），鼓、貝斯步驟皆命中跨節點快取；AI 群組 188 s（CREPE 124 s，單獨量測 41 s，差異疑為同時段機器上其他程式負載，未深究）。
