@@ -12,3 +12,4 @@ demucs            # 分軌（fast＝htdemucs、quality＝htdemucs_ft）
 torchaudio        # torchcrepe 需要
 torchcrepe        # 人聲音高（crepe 在 Python 3.13 無法建置時的替代）；安裝時用 --no-deps 避免動到 torch
 beat-this         # 小節第一拍相位（BeatThisDownbeatNode）
+lv-chordia @ git+https://github.com/openmirlab/lv-chordia.git   # 和弦辨識（LvChordiaChordNode）

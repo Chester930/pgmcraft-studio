@@ -277,3 +277,24 @@ CPU 實測 30 秒片段：htdemucs 44.5 s、htdemucs_ft 312.8 s（約 7 倍；De
 
 觀察：相位修好後和弦一致度幾乎不變，主因應在和弦辨識本身（PGMCraft 的和弦引擎 vs 樂團譜工具的 lv-chordia）；
 段落數 8 vs 草稿 14，偏少。兩項都等使用者改完 golden 真值再定優先順序。
+
+### 6.9 接上 lv-chordia、和弦對齊依時間加權、靜音過濾改參考軌（2026-12-12）
+
+原和弦辨識（`MusicAnalyzer.analyze_chords`）是逐小節平均 chroma 比對固定範本，未用訓練過的模型。
+經使用者同意安裝 `lv-chordia` 1.1.0（無其他新相依），Windows 上整首約 34 s，結果與樂團譜工具 Docker 版逐段相同。
+
+1. **`LvChordiaChordNode`**（KeyChordAnalysisNode 之後）：以 lv-chordia 原始段落取代範本結果，Harte 標記換成內部和弦名；
+   依 SHA-1 磁碟快取；失敗保留原結果並記降級。
+2. **`GridConstrainedChordNode`**：半小節主和弦原以「碰到幾段」投票，改依重疊時間加權（`_duration_weighted_chord`）。
+3. **`HarmonicSilenceGateNode`**：原以 `harmonic_track_path`＋固定門檻 0.01。快速分軌只有 4 軌，和聲軌近乎只剩貝斯，
+   05_haikuo 前 66 s 為 −90 dB，40／133 段和弦被清成 N/A。改以去人聲伴奏為參考、門檻＝整軌 RMS×0.03（下限 −60 dBFS）。
+
+| 05_haikuo 和弦 vs 樂團譜草稿 | 根音 | 大小調 |
+|---|---|---|
+| 範本比對（原） | 0.36 | 0.22 |
+| lv-chordia＋舊靜音過濾（整條流程實跑） | 0.64 | 0.63 |
+| lv-chordia＋對齊小節＋新靜音過濾（和弦後段離線重跑） | **0.95** | **0.93** |
+| lv-chordia 原始輸出 | 0.97 | 0.95 |
+
+（最後兩列以 run8 的小節表離線重跑和弦後段三個節點；整條流程待記憶體充裕時再驗證。草稿本身以 lv-chordia 為基礎，
+這裡的一致度偏樂觀，準確度以使用者改完的 golden 為準。）
