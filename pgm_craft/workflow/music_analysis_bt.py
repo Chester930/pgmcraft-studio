@@ -534,6 +534,52 @@ class KeyChangeNode(BaseNode):
         return NodeStatus.SUCCESS
 
 
+class BeatThisDownbeatNode(BaseNode):
+    """以 Beat This 的小節第一拍校正拍號相位（只改拍號，不動拍子時間）。
+
+    放在 MeasureMapNode 之前，作為最後決定相位的節點。未安裝 beat-this、停用重型模型或推論失敗時，
+    保留原拍號並記錄降級。詳見 pgm_craft/downbeat_phase.py。
+    """
+    required_keys = ["beats"]
+    optional_keys = ["audio_path", "refined_beats"]
+    output_keys = ["beats", "refined_beats", "beat_this_downbeats", "downbeat_phase_report"]
+
+    def __init__(self):
+        super().__init__("BeatThisDownbeatNode")
+
+    def execute(self, blackboard: Blackboard) -> NodeStatus:
+        from pgm_craft.downbeat_phase import detect_downbeats, relabel_beats
+        audio_path = blackboard.get_val("audio_path")
+        try:
+            if not audio_path or not os.path.exists(audio_path):
+                raise FileNotFoundError(f"audio_path 不存在：{audio_path}")
+            downbeats = detect_downbeats(audio_path)
+        except Exception as e:
+            print(f"[{self.name} Warning] Beat This 無法執行，保留原拍號：{e}")
+            blackboard.record_degradation(self.name, e, "keep_existing_downbeat_phase")
+            return NodeStatus.SUCCESS
+
+        blackboard.set_val("beat_this_downbeats", downbeats)
+        report = {}
+        for key in ("refined_beats", "beats"):
+            arr = blackboard.get_val(key)
+            if arr is None or len(arr) == 0:
+                continue
+            arr = np.asarray(arr, dtype=float)
+            if arr.ndim != 2 or arr.shape[1] < 2:
+                continue
+            labels, rep = relabel_beats(arr[:, 0], arr[:, 1].astype(int), downbeats)
+            new = arr.copy()
+            new[:, 1] = labels
+            blackboard.set_val(key, new)
+            report[key] = rep
+        blackboard.set_val("downbeat_phase_report", report)
+        rep = report.get("refined_beats") or report.get("beats") or {}
+        print(f"[{self.name}] 小節第一拍以 Beat This 校正：對上 {rep.get('matched_downbeats')}/"
+              f"{rep.get('external_downbeats')}，拍號 {rep.get('meter')}，改動 {rep.get('changed_labels')} 拍")
+        return NodeStatus.SUCCESS
+
+
 def build_music_analysis_tree() -> SequenceNode:
     """
     建立 Stage 4 樂曲與和聲分析 Behavior Tree (已調整 correct execution order)
@@ -542,6 +588,7 @@ def build_music_analysis_tree() -> SequenceNode:
         SynthesizeHarmonicTrackNode(),
         KeyChordAnalysisNode(),
         MultiBandChromaKeyNode(),       # 👈 Bass 根音多頻段對齊校正
+        BeatThisDownbeatNode(),         # 👈 以 Beat This 校正小節第一拍相位（2026-12-12）
         MeasureMapNode(),               # 👈 產出 measure_map 供後面節點使用
         GridConstrainedChordNode(),     # 👈 結合 measure_map 小節平滑化
         HarmonicSilenceGateNode(),       # 👈 過濾留白靜音區間之 Ghost Chords
