@@ -63,6 +63,44 @@ def eval_sections(ref_starts: Sequence[float], est_starts: Sequence[float], end_
     return out
 
 
+def _to_bar(times: Sequence[float], downbeats: Sequence[float]) -> list:
+    """時間 → 最近的小節第一拍索引（0 起算）。"""
+    db = np.asarray(sorted(float(x) for x in downbeats))
+    out = []
+    for t in times:
+        out.append(int(np.argmin(np.abs(db - float(t)))))
+    return out
+
+
+def eval_sections_bars(ref_starts: Sequence[float], est_starts: Sequence[float],
+                       downbeats: Sequence[float]) -> dict:
+    """段落邊界以「小節」為單位評估（2026-12-12）。
+
+    秒數容許窗對慢歌不公平（05_haikuo 一小節 3.12 s，差一小節就超過 ±3 s）。這裡把兩邊的段落起點換成
+    第幾小節（依同一組小節第一拍），一對一配對，回報差 0 小節與 ±1 小節的 P/R/F。
+    第 0 小節（歌曲開頭）不計：每份結果都一定有。
+    """
+    if len(downbeats) == 0:
+        return {}
+    ref = sorted(set(b for b in _to_bar(ref_starts, downbeats) if b > 0))
+    est = sorted(set(b for b in _to_bar(est_starts, downbeats) if b > 0))
+    out = {"ref_boundaries": len(ref), "est_boundaries": len(est)}
+    for tol in (0, 1):
+        used, hits = set(), 0
+        for r in ref:
+            cand = [e for e in est if abs(e - r) <= tol and e not in used]
+            if cand:
+                used.add(min(cand, key=lambda e: abs(e - r)))
+                hits += 1
+        p = hits / len(est) if est else 0.0
+        rc = hits / len(ref) if ref else 0.0
+        f = 2 * p * rc / (p + rc) if p + rc else 0.0
+        out[f"f@{tol}bar"] = round(f, 4)
+        out[f"p@{tol}bar"] = round(p, 4)
+        out[f"r@{tol}bar"] = round(rc, 4)
+    return out
+
+
 def eval_chords(ref: Sequence[dict], est: Sequence[dict]) -> dict:
     """和弦 WCSR（root、majmin）。`ref` / `est`：[{"start", "end", "chord"}]。"""
     import mir_eval
