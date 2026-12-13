@@ -940,6 +940,12 @@ class ExtractClapSnapEventsNode(BaseNode):
         self.separator = separator or CascadedStemSeparator()
 
     def execute(self, blackboard: Blackboard) -> NodeStatus:
+        # 2026-12-13：預設略過。輸出 claps_snaps.wav 沒有任何後續節點讀取、也不在交付壓縮包內，
+        # HPSS 每首約 23–75 s。需要時設 PGM_EXTRACT_CLAPS=1。
+        if os.environ.get("PGM_EXTRACT_CLAPS", "0").strip() != "1":
+            print("[ExtractClapSnapEvents] 略過（未設 PGM_EXTRACT_CLAPS=1；輸出沒有後續節點使用）")
+            return NodeStatus.SUCCESS
+
         inst_path = blackboard.get_val("instrumental_path") or blackboard.get_val("audio_path")
         stems_dir = blackboard.get_val("stems_dir")
         events_dir = os.path.join(stems_dir, "events")
