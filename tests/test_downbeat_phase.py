@@ -101,3 +101,43 @@ def test_node_extends_head_with_beat_this_beats(monkeypatch):
         assert out[0, 0] == pytest.approx(0.0) and len(out) == 24
         assert list(out[:8, 1].astype(int)) == [1, 2, 3, 4, 1, 2, 3, 4]
         assert bb["downbeat_phase_report"]["beats"]["added_head"] == 8
+
+
+def test_node_replaces_grid_when_half_tempo_and_offbeat(monkeypatch):
+    """04_butterfly 實例：我方拍子是半速（85 vs 165 BPM）且落在反拍，Beat This 小節第一拍只對上 5/165，
+    原本會推出拍號 10。對上不到一半時改用 Beat This 的整組拍子。"""
+    import pgm_craft.downbeat_phase as dp
+    from pgm_craft.workflow.music_analysis_bt import BeatThisDownbeatNode
+    ref = np.arange(0.0, 40.0, 0.36)
+    monkeypatch.setattr(dp, "detect_beats_and_downbeats", lambda p: (ref, ref[::4]))
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "a.wav")
+        open(p, "wb").close()
+        bb = Blackboard()
+        bb.set_val("audio_path", p)
+        half_off = np.arange(0.36, 40.0, 0.72)                 # 半速、落在第 2、4 拍
+        bb.set_val("beats", np.column_stack([half_off, np.tile([1, 2, 3, 4], 60)[:len(half_off)]]))
+        assert BeatThisDownbeatNode().run(bb) == NodeStatus.SUCCESS
+        out = np.asarray(bb["beats"])
+        assert len(out) == len(ref)
+        assert set(out[:, 1].astype(int)) == {1, 2, 3, 4}
+        rep = bb["downbeat_phase_report"]["beats"]
+        assert rep["replaced_with_beat_this"] is True
+        assert rep["meter"] == 4
+
+
+def test_node_keeps_grid_when_downbeats_mostly_match(monkeypatch):
+    import pgm_craft.downbeat_phase as dp
+    from pgm_craft.workflow.music_analysis_bt import BeatThisDownbeatNode
+    ref = np.arange(0.0, 20.0, 0.5)
+    monkeypatch.setattr(dp, "detect_beats_and_downbeats", lambda p: (ref + 0.02, ref[::4]))
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "a.wav")
+        open(p, "wb").close()
+        bb = Blackboard()
+        bb.set_val("audio_path", p)
+        ours = np.column_stack([ref, np.ones(len(ref))])
+        bb.set_val("beats", ours)
+        assert BeatThisDownbeatNode().run(bb) == NodeStatus.SUCCESS
+        assert np.allclose(np.asarray(bb["beats"])[:, 0], ref)   # 時間沒被換掉
+        assert bb["downbeat_phase_report"]["beats"]["replaced_with_beat_this"] is False
