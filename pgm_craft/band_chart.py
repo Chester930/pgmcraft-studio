@@ -192,6 +192,20 @@ def assign_stem_sublabels(scores: dict[str, Sequence[float]], active: Sequence[b
     return out
 
 
+def strings_activity(active: Sequence[bool], scores: Sequence[float], threshold: float = 0.02,
+                     smooth: int = 5, hold: int = 4) -> list[bool]:
+    """弦樂在場：other 分軌（6 軌分離，已去吉他、鋼琴）有聲，且 `smooth` 小節中位數弦樂分數 ≥ `threshold`。
+
+    疊加判斷，不從鍵盤（Kb）搶小節：弦樂常與鍵盤同時出現。門檻 0.02 為事先固定值；
+    手寫譜 5 首 19 筆弦樂標記離線答對 14 筆（2026-12-13，docs/OPTIMIZATION-PROPOSALS-20261211.md §8.7）。
+    """
+    n = len(active)
+    sc = np.asarray([float(scores[i]) if i < len(scores) else 0.0 for i in range(n)])
+    half = smooth // 2
+    med = [float(np.median(sc[max(0, i - half):i + half + 1])) if n else 0.0 for i in range(n)]
+    return debounce([bool(active[i] and med[i] >= threshold) for i in range(n)], hold)
+
+
 # ---------------------------------------------------------------------------
 # Drums
 # ---------------------------------------------------------------------------

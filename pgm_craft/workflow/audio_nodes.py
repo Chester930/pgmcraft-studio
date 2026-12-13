@@ -1680,9 +1680,14 @@ class InstrumentPresenceNode(BaseNode):
     有分軌（blackboard `stems` 內含 drums / bass / vocals / guitar / piano / other 檔案）時改走
     stem-based 判定（`pgm_craft.band_chart`）：逐軌逐小節 RMS、相對該軌大聲程度的門檻、防抖，
     並輸出樂器進出事件與段落樂器摘要；沒有分軌時沿用整首混音的頻帶判定（legacy）。
+
+    吉他、鋼琴、其他（Kb）改用整首 htdemucs_6s 分離（`PGM_INST_6STEM=0` 關閉）；弦樂（Str）以 PANNs
+    對 6 軌的 other 逐小節打分，疊加判斷（不從 Kb 搶小節）。分離或 PANNs 不可用時退回原本的分軌，不產生假分軌。
     """
     required_keys = ["measure_map"]
-    optional_keys = ["audio_path", "output_dir", "y", "sr", "stems", "sections", "stem_sublabel_scores"]
+    optional_keys = ["audio_path", "original_wav_path", "output_dir", "y", "sr", "stems", "sections",
+                     "stem_sublabel_scores"]
+    SIX_STEM_PARTS = ("guitar", "piano", "other")
     output_keys = ["instrument_matrix", "instrument_presence_json", "instrument_events", "section_instrument_summary"]
 
     STEM_LABELS = {"vocals": "Vo", "drums": "Dr", "bass": "Bs", "guitar": "Gtr", "piano": "Pn", "other": "Kb"}
@@ -1698,6 +1703,8 @@ class InstrumentPresenceNode(BaseNode):
         paths = {k: stems[k] for k in self.STEM_LABELS if isinstance(stems.get(k), str) and os.path.exists(stems[k])}
         if not paths or not measure_map:
             return None
+        six = self._six_stem_paths(blackboard)
+        paths.update(six)
         edges = bc.bar_edges_from_measure_map(measure_map)
         activity, levels, labels = {}, {}, dict(self.STEM_LABELS)
         for stem, path in paths.items():
@@ -1707,8 +1714,19 @@ class InstrumentPresenceNode(BaseNode):
             hold = self.VOCAL_HOLD if stem == "vocals" else self.DEFAULT_HOLD
             levels[stem] = [round(v, 1) for v in lv]
             activity[stem] = bc.debounce(act, hold)
-        # optional：other / piano 依逐小節分類分數細分（例如 PANNs → {"other": {"Str": [...], "Org": [...]}}）
+        # 弦樂：6 軌 other 有聲且 PANNs 弦樂分數過門檻（疊加，Kb 照舊）
         sub_scores = blackboard.get_val("stem_sublabel_scores") or {}
+        strings_score = None
+        if "other" in six and "other" in activity and not sub_scores.get("other"):
+            from pgm_craft import strings_tag
+            scores = strings_tag.panns_strings_scores(six["other"], edges)
+            if scores is not None:
+                strings_score = scores
+                st = bc.strings_activity(activity["other"], scores)
+                if any(st):
+                    activity["other:Str"] = st
+                    labels["other:Str"] = "Str"
+        # optional：other / piano 依逐小節分類分數細分（例如 PANNs → {"other": {"Str": [...], "Org": [...]}}）
         for stem, default in (("other", "Kb"), ("piano", "Pn")):
             if stem in activity and sub_scores.get(stem):
                 parts = bc.assign_stem_sublabels(sub_scores[stem], activity.pop(stem), default=default)
@@ -1720,7 +1738,25 @@ class InstrumentPresenceNode(BaseNode):
         events = bc.activity_events(activity, labels)
         sections = blackboard.get_val("sections") or []
         summary = bc.section_instrument_summary(sections, measure_map, activity, labels) if sections else []
-        return {"activity": activity, "levels": levels, "labels": labels, "events": events, "summary": summary}
+        return {"activity": activity, "levels": levels, "labels": labels, "events": events, "summary": summary,
+                "strings_score": strings_score, "six_stem": sorted(six)}
+
+    def _six_stem_paths(self, blackboard: Blackboard) -> dict:
+        """整首 htdemucs_6s 的 guitar / piano / other；失敗或關閉時回傳 {}（沿用原分軌，不用假分軌）。"""
+        if os.environ.get("PGM_INST_6STEM", "1").strip() == "0":
+            return {}
+        src = blackboard.get_val("original_wav_path") or blackboard.get_val("audio_path")
+        if not src or not os.path.exists(src):
+            return {}
+        out_dir = os.path.join(blackboard.get_val("output_dir", "outputs"), "stems6")
+        try:
+            os.makedirs(out_dir, exist_ok=True)  # _demucs_separate 不建資料夾
+            got = CascadedStemSeparator()._demucs_separate(src, out_dir, "htdemucs_6s", set(self.SIX_STEM_PARTS))
+        except Exception as exc:
+            print(f"[BT Node: {self.name}] 6-stem separation unavailable ({exc}); using existing stems.")
+            blackboard.record_degradation(self.name, f"6-stem separation unavailable: {exc}", "existing_stems")
+            return {}
+        return {k: v for k, v in got.items() if k in self.SIX_STEM_PARTS and isinstance(v, str) and os.path.exists(v)}
 
     def execute(self, blackboard: Blackboard) -> NodeStatus:
         measure_map = blackboard.get_val("measure_map") or []
@@ -1819,7 +1855,8 @@ class InstrumentPresenceNode(BaseNode):
         events = [dict(e, measure=measure_map[e["bar"]].get("measure", e["bar"] + 1)) for e in res["events"]]
         with open(json_path, "w", encoding="utf-8") as f:
             json.dump({"instrument_presence": matrix, "events": events, "sections": res["summary"],
-                       "labels": res["labels"], "levels_db": res["levels"], "method": "stem_based"},
+                       "labels": res["labels"], "levels_db": res["levels"], "method": "stem_based",
+                       "six_stem_parts": res.get("six_stem", []), "strings_score": res.get("strings_score")},
                       f, ensure_ascii=False, indent=2)
         blackboard.set_val("instrument_matrix", matrix)
         blackboard.set_val("instrument_presence_json", json_path)
