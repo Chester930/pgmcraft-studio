@@ -171,3 +171,14 @@ def test_golden_from_csv_requires_first_key():
         _write_csv(p, [{"小節": 1, "時間": 0.0, "段落": "", "級數": "1", "調性": "", "樂器進出": ""}])
         with pytest.raises(ValueError):
             golden_from_csv(p)
+
+
+def test_eval_sections_bars_counts_one_bar_offset_as_hit():
+    from pgm_craft.band_chart_eval import eval_sections_bars
+    db = [3.12 * i for i in range(40)]
+    ref = [0.0, db[7], db[15], db[23]]
+    est = [0.0, db[7], db[16], db[30]]           # 一個完全相同、一個差 1 小節、一個錯
+    out = eval_sections_bars(ref, est, db)
+    assert out["ref_boundaries"] == 3 and out["est_boundaries"] == 3
+    assert out["r@0bar"] == round(1 / 3, 4)
+    assert out["r@1bar"] == round(2 / 3, 4)

@@ -496,6 +496,20 @@ class DynamicMeterChangeGuardNode(BaseNode):
             return NodeStatus.SUCCESS
 
 
+def global_key_from_changes(changes: list, bar_chords: list = None):
+    """由逐段調性推全曲主調（2026-12-13）：取開頭的調號，回傳 `"G Major"` 形式，無資料回傳 None。
+
+    - 取開頭而非佔最多小節者：樂譜／歌單慣例標原調＝開頭的調（13_weixiao Gb→Eb→Gb→Eb，Eb 小節較多）。
+    - 一律以大調名稱表示，與 `track_key_changes` 相同：關係大小調共用調號，僅靠和弦次數分不出主音
+      （13_weixiao 的 Gb 段 Ebm 17 次、Gb 5 次，草稿仍標 Gb）。
+    - `bar_chords` 保留為參數以便日後加入大小調判斷，目前未使用。
+    """
+    if not changes:
+        return None
+    first = sorted(changes, key=lambda c: int(c["bar"]))[0]["key"]
+    return f"{first} Major" if first else None
+
+
 class KeyChangeNode(BaseNode):
     """
     【逐段調性／候選轉調點】
@@ -506,7 +520,7 @@ class KeyChangeNode(BaseNode):
     """
     required_keys = ["chord_progression", "measure_map"]
     optional_keys = ["sections"]
-    output_keys = ["key_changes"]
+    output_keys = ["key_changes", "estimated_key", "estimated_key_template"]
 
     def __init__(self, window: int = 8, switch_cost: float = 3.0):
         super().__init__("KeyChangeNode")
@@ -541,7 +555,8 @@ class KeyChangeNode(BaseNode):
             for sec in blackboard.get_val("sections") or []:
                 if "measure" in sec:
                     starts.append(int(sec["measure"]) - 1)
-            changes = track_key_changes(self.bar_chords(chords, measure_map), window=self.window,
+            bars = self.bar_chords(chords, measure_map)
+            changes = track_key_changes(bars, window=self.window,
                                         switch_cost=self.switch_cost, section_starts=starts or None)
             for c in changes:
                 m = measure_map[min(c["bar"], len(measure_map) - 1)]
@@ -549,6 +564,14 @@ class KeyChangeNode(BaseNode):
                 c["time"] = float(m.get("start_time", 0.0))
                 c["source"] = "candidate"
             blackboard.set_val("key_changes", changes)
+            # 2026-12-13：全曲主調改以逐段調性為準；原範本比對結果保留在 estimated_key_template
+            global_key = global_key_from_changes(changes, bars)
+            if global_key:
+                old_key = blackboard.get_val("estimated_key")
+                blackboard.set_val("estimated_key_template", old_key)
+                blackboard.set_val("estimated_key", global_key)
+                if old_key and old_key != global_key:
+                    print(f"[{self.name}] 全曲主調依逐段調性更正：{old_key} → {global_key}")
             print(f"[{self.name}] 🎼 調性路徑：{' → '.join(c['key'] + '@m' + str(c['measure']) for c in changes)}")
         except Exception as e:
             print(f"[{self.name} Warning] 轉調偵測異常: {e}")

@@ -731,97 +731,58 @@ class BeatFusionArbitratorNode(BaseNode):
             return NodeStatus.SUCCESS
 
         # 融合計算
-        fused_beats = []
         timestamps_a = beats_a[:, 0].astype(float)
         timestamps_b = beats_b[:, 0].astype(float)
 
         switched_to_b = 0
         used_a = 0
 
-        # 以時間為主軸融合
-        max_time = max(timestamps_a[-1], timestamps_b[-1])
-        all_times = np.union1d(timestamps_a, timestamps_b)
-        all_times = np.sort(all_times)
+        # 2026-12-13：A 軌能量過低的連續區段，直接採用 B 軌落在該時間範圍內的實際拍子。
+        # 原本逐拍替換，B 候選距上一拍過近／過遠時改用「上一拍＋拍距」慣性推算，完全不看 A 拍的實際時間；
+        # 13_weixiao 的 A 軌幾乎整首低於門檻且拍距偏密，誤差累積後拍子排到 322 s（音檔 264 s），
+        # 180–240 s 反而一拍都沒有。B 軌在該區段沒有拍子時才保留 A 軌原拍。
+        def _rms_at(t):
+            a0 = int(max(0, (t - 0.1) * sr))
+            a1 = int(min(len(y_rhythm), (t + 0.1) * sr))
+            return float(np.sqrt(np.mean(y_rhythm[a0:a1] ** 2))) if a1 > a0 else 0.0
 
-        # Pass 163: 讀取 v1 網格作為速度慣性約束參考
-        v1_grid = blackboard.get_val("v1_reference_beat_grid")
-        if v1_grid is not None and len(v1_grid) > 0:
-            grid_arr = np.asarray(v1_grid)
-            if grid_arr.ndim == 2 and grid_arr.shape[1] >= 2:
-                down_mask = grid_arr[:, 1] == 1
-                v1_beats = grid_arr[down_mask, 0] if np.any(down_mask) else grid_arr[:, 0]
-            else:
-                v1_beats = grid_arr.reshape(-1)
-        else:
-            v1_beats = None
-
-        # 簡單高保真融合演算法：以 A 軌的時間軸為基本骨架，在 A 軌能量過低時補入 B 軌
+        low = np.array([_rms_at(float(t)) < self.energy_threshold for t in timestamps_a], dtype=bool)
+        ioi_a = float(np.median(np.diff(timestamps_a))) if len(timestamps_a) > 1 else 0.5
         final_beats_list = []
         track_b_spans = []
-        current_span_start = None
-        current_span_count = 0
-
-        for row in beats_a:
-            t, label = float(row[0]), int(row[1])
-            start_sample = int(max(0, (t - 0.1) * sr))
-            end_sample = int(min(len(y_rhythm), (t + 0.1) * sr))
-            segment_rms = np.sqrt(np.mean(y_rhythm[start_sample:end_sample] ** 2)) if end_sample > start_sample else 0.0
-
-            if segment_rms < self.energy_threshold:
-                if current_span_start is None:
-                    current_span_start = t
-                current_span_count += 1
-
-                # 鼓軌在此時間點靜音 (Intro/Breakdown)：開啟 Tempo Inertia 速度慣性引擎
-                idx_b = np.argmin(np.abs(timestamps_b - t))
-                t_candidate = float(beats_b[idx_b, 0])
-                label_candidate = int(beats_b[idx_b, 1])
-
-                # Pass 163: 優先從 v1 網格獲取該區間的真實步距，若無則降級至既有前 2 拍步距
-                last_interval = None
-                if v1_beats is not None and len(v1_beats) > 1:
-                    near_v1 = v1_beats[(v1_beats >= t - 3.0) & (v1_beats <= t + 3.0)]
-                    if len(near_v1) >= 2:
-                        last_interval = float(np.median(np.diff(near_v1))) / 4.0  # downbeat 間距轉為單拍間距
-
-                if last_interval is None or last_interval <= 0:
-                    if len(final_beats_list) >= 2:
-                        last_interval = final_beats_list[-1][0] - final_beats_list[-2][0]
-                    else:
-                        last_interval = 0.5  # 預設 120 BPM
-
-                # 若選出的 B 軌拍點與上一拍時間過近 (< 0.7 * last_interval) 或過遠，使用穩定慣性內插
-                if final_beats_list and (t_candidate - final_beats_list[-1][0] < 0.7 * last_interval or t_candidate - final_beats_list[-1][0] > 1.4 * last_interval):
-                    inertia_t = final_beats_list[-1][0] + last_interval
-                    inertia_label = (int(final_beats_list[-1][1]) % 4) + 1
-                    final_beats_list.append([inertia_t, inertia_label])
-                    switched_to_b += 1
-                    continue
-                else:
-                    final_beats_list.append([t_candidate, label_candidate])
-                    switched_to_b += 1
-                    continue
+        i = 0
+        n = len(beats_a)
+        while i < n:
+            if not low[i]:
+                final_beats_list.append([float(beats_a[i, 0]), int(beats_a[i, 1])])
+                used_a += 1
+                i += 1
+                continue
+            j = i
+            while j + 1 < n and low[j + 1]:
+                j += 1
+            lo = float(timestamps_a[i]) - 0.5 * ioi_a
+            hi = float(timestamps_a[j]) + 0.5 * ioi_a
+            if i > 0:
+                lo = max(lo, float(timestamps_a[i - 1]) + 0.5 * ioi_a)
+            if j + 1 < n:
+                hi = min(hi, float(timestamps_a[j + 1]) - 0.5 * ioi_a)
+            in_span = beats_b[(timestamps_b >= lo) & (timestamps_b <= hi)]
+            if len(in_span):
+                for row in in_span:
+                    final_beats_list.append([float(row[0]), int(row[1])])
+                switched_to_b += int(len(in_span))
             else:
-                if current_span_start is not None:
-                    track_b_spans.append({
-                        "start_time": round(current_span_start, 3),
-                        "end_time": round(t, 3),
-                        "beat_count": current_span_count,
-                        "reason": "low_rhythm_energy"
-                    })
-                    current_span_start = None
-                    current_span_count = 0
-
-            final_beats_list.append([t, label])
-            used_a += 1
-
-        if current_span_start is not None:
+                for k in range(i, j + 1):
+                    final_beats_list.append([float(beats_a[k, 0]), int(beats_a[k, 1])])
+                used_a += j - i + 1
             track_b_spans.append({
-                "start_time": round(current_span_start, 3),
-                "end_time": round(beats_a[-1][0], 3),
-                "beat_count": current_span_count,
-                "reason": "low_rhythm_energy"
+                "start_time": round(float(timestamps_a[i]), 3),
+                "end_time": round(float(timestamps_a[j]), 3),
+                "beat_count": int(len(in_span)),
+                "reason": "low_rhythm_energy" if len(in_span) else "low_rhythm_energy_no_track_b_beats",
             })
+            i = j + 1
 
         # 2026-12-12：A 軌沒有拍子的區段（無鼓前奏／尾奏／長空白）上面的迴圈走訪不到，
         # 改由 B 軌補上；標籤依 A 軌拍號從相鄰的 A 拍往前／往後數，讓小節相位接得上。
