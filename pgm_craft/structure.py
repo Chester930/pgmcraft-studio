@@ -184,10 +184,88 @@ def fixed_ratio_sections(n_bars: int) -> list[int]:
 
 
 def allin1_sections(audio_path: str) -> Optional[list[dict]]:
-    """若安裝了 All-In-One（Kim & Nam, WASPAA 2023），回傳 `[{"start", "end", "label"}]`；否則 None。"""
+    """All-In-One（Kim & Nam, WASPAA 2023）段落：`[{"start", "end", "label"}]`；不可用時回傳 None。
+
+    依序嘗試：
+    1. 本機已安裝 `allin1`（Linux）。
+    2. 環境變數 `PGM_ALLIN1_DOCKER` 指定的 Docker 映像（Windows 用；須明確開啟，因為會多用 3–4 GB
+       記憶體，且與 WSL 內其他服務共用上限）。結果依音檔 SHA-1 快取於 `PGM_ALLIN1_CACHE_DIR`
+       （預設 `~/.cache/pgm_craft/allin1`）。
+
+    2026-12-13 以使用者手寫譜 5 首為答案：±1 小節 F 0.85（PGM 投票版 0.75）。
+    """
     try:
         import allin1  # pyright: ignore[reportMissingImports]
     except Exception:
-        return None
+        return _allin1_docker_sections(audio_path)
     res = allin1.analyze(audio_path)
     return [{"start": float(s.start), "end": float(s.end), "label": str(s.label)} for s in res.segments]
+
+
+_ALLIN1_DOCKER_SCRIPT = (
+    "import allin1, json, sys\n"
+    "r = allin1.analyze('/a/audio.wav', demix_dir='/o/demix', spec_dir='/o/spec')\n"
+    "json.dump({'segments': [{'start': float(s.start), 'end': float(s.end), 'label': str(s.label)}"
+    " for s in r.segments]}, open('/o/segments.json', 'w'))\n"
+)
+
+
+def _file_sha1(path: str) -> str:
+    import hashlib
+    h = hashlib.sha1()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _allin1_docker_sections(audio_path: str, timeout: int = 1800) -> Optional[list[dict]]:
+    """以 Docker 映像執行 All-In-One；未設定 `PGM_ALLIN1_DOCKER`、找不到 docker 或執行失敗時回傳 None。"""
+    import json
+    import os
+    import shutil
+    import subprocess
+    import tempfile
+
+    image = os.environ.get("PGM_ALLIN1_DOCKER", "").strip()
+    if not image or not os.path.exists(audio_path):
+        return None
+    cache_dir = os.environ.get("PGM_ALLIN1_CACHE_DIR") or os.path.join(
+        os.path.expanduser("~"), ".cache", "pgm_craft", "allin1")
+    try:
+        key = _file_sha1(audio_path)
+    except OSError:
+        return None
+    cache = os.path.join(cache_dir, f"{key}.json")
+    if os.path.exists(cache):
+        try:
+            with open(cache, encoding="utf-8") as f:
+                return json.load(f)["segments"]
+        except (OSError, ValueError, KeyError):
+            pass
+    docker = shutil.which("docker")
+    if not docker:
+        return None
+    with tempfile.TemporaryDirectory(prefix="pgm_allin1_") as work:
+        in_dir, out_dir = os.path.join(work, "a"), os.path.join(work, "o")
+        os.makedirs(in_dir)
+        os.makedirs(out_dir)
+        # 容器內一律用 ASCII 檔名，避免中文路徑在掛載後出錯
+        shutil.copyfile(audio_path, os.path.join(in_dir, "audio.wav"))
+        cmd = [docker, "run", "--rm", "-v", f"{in_dir}:/a:ro", "-v", f"{out_dir}:/o", image,
+               "python", "-c", _ALLIN1_DOCKER_SCRIPT]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        except (OSError, subprocess.SubprocessError) as exc:
+            print(f"[allin1] Docker 執行失敗：{exc}")
+            return None
+        result = os.path.join(out_dir, "segments.json")
+        if proc.returncode != 0 or not os.path.exists(result):
+            print(f"[allin1] Docker 回傳 {proc.returncode}：{(proc.stderr or '')[-300:]}")
+            return None
+        with open(result, encoding="utf-8") as f:
+            data = json.load(f)
+    os.makedirs(cache_dir, exist_ok=True)
+    with open(cache, "w", encoding="utf-8") as f:
+        json.dump(data, f)
+    return data["segments"]

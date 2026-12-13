@@ -1336,7 +1336,8 @@ class BasicPitchNode(BaseNode):
 class SectionStructureNode(BaseNode):
     """Segments audio measures into structural sections (Intro, Verse, Chorus, Outro)."""
     required_keys = ["measure_map"]
-    optional_keys = ["y", "sr", "chord_progression", "stems", "structure_track_path", "output_dir", "project_dir"]
+    optional_keys = ["y", "sr", "chord_progression", "stems", "structure_track_path", "output_dir", "project_dir",
+                     "audio_path", "original_wav_path"]
     output_keys = ["sections", "sections_json"]
 
     def __init__(self):
@@ -1393,7 +1394,7 @@ class SectionStructureNode(BaseNode):
     MIN_BARS_FOR_AUDIO = 16  # 分群至少需要數個 4 小節段落才有意義；短片段沿用固定比例
 
     def _audio_sections(self, blackboard: Blackboard, measure_map: list) -> list:
-        """有音訊時的段落分析：All-In-One（若已安裝）→ Laplacian 頻譜分群（librosa）。無音訊回傳 []。
+        """有音訊時的段落分析：All-In-One（本機安裝或 `PGM_ALLIN1_DOCKER`）→ Laplacian 投票。無音訊回傳 []。
 
         Laplacian 版在 15 首實歌上，以 All-In-One 邊界為參照 F@3s＝0.536（舊固定比例 0.185）。
         """
@@ -1404,8 +1405,11 @@ class SectionStructureNode(BaseNode):
         edges = bc.bar_edges_from_measure_map(measure_map)
         starts = edges[:-1]
         audio_path = blackboard.get_val("structure_track_path") or blackboard.get_val("audio_path")
-        if audio_path and os.path.exists(str(audio_path)):
-            segs = st.allin1_sections(str(audio_path))
+        # All-In-One 自己會分軌，給原曲（與樂團譜草稿相同）；結構分軌混音只給 Laplacian 用
+        full_mix = (blackboard.get_val("original_wav_path") or blackboard.get_val("audio_path")
+                    or audio_path)
+        if full_mix and os.path.exists(str(full_mix)):
+            segs = st.allin1_sections(str(full_mix))
             if segs:
                 out, count, seen = [], {}, set()
                 for seg in segs:
