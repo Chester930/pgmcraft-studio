@@ -114,7 +114,8 @@ def test_extract_count_in_voice_node(tmp_path):
     assert os.path.exists(bb.get_val("count_in_path"))
 
 
-def test_extract_clap_snap_events_node(tmp_path):
+def test_extract_clap_snap_events_node(tmp_path, monkeypatch):
+    monkeypatch.setenv("PGM_EXTRACT_CLAPS", "1")   # 2026-12-13 起預設略過，需明確開啟
     inst_path = _make_dummy_wav(str(tmp_path / "instrumental.wav"))
     stems_dir = tmp_path / "stems"
     os.makedirs(stems_dir)

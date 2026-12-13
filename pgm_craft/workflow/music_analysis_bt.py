@@ -615,7 +615,7 @@ class LvChordiaChordNode(BaseNode):
 
 
 class BeatThisDownbeatNode(BaseNode):
-    """以 Beat This 的小節第一拍校正拍號相位（只改拍號，不動拍子時間）。
+    """以 Beat This 的小節第一拍校正拍號相位，並補上曲首／曲尾缺的拍子（既有拍子時間不動）。
 
     放在 MeasureMapNode 之前，作為最後決定相位的節點。未安裝 beat-this、停用重型模型或推論失敗時，
     保留原拍號並記錄降級。詳見 pgm_craft/downbeat_phase.py。
@@ -624,16 +624,17 @@ class BeatThisDownbeatNode(BaseNode):
     optional_keys = ["audio_path", "refined_beats"]
     output_keys = ["beats", "refined_beats", "beat_this_downbeats", "downbeat_phase_report"]
 
-    def __init__(self):
+    def __init__(self, min_match_ratio: float = 0.5):
         super().__init__("BeatThisDownbeatNode")
+        self.min_match_ratio = min_match_ratio
 
     def execute(self, blackboard: Blackboard) -> NodeStatus:
-        from pgm_craft.downbeat_phase import detect_downbeats, relabel_beats
+        from pgm_craft.downbeat_phase import detect_beats_and_downbeats, extend_with_reference_beats, relabel_beats
         audio_path = blackboard.get_val("audio_path")
         try:
             if not audio_path or not os.path.exists(audio_path):
                 raise FileNotFoundError(f"audio_path 不存在：{audio_path}")
-            downbeats = detect_downbeats(audio_path)
+            ref_beats, downbeats = detect_beats_and_downbeats(audio_path)
         except Exception as e:
             print(f"[{self.name} Warning] Beat This 無法執行，保留原拍號：{e}")
             blackboard.record_degradation(self.name, e, "keep_existing_downbeat_phase")
@@ -648,7 +649,25 @@ class BeatThisDownbeatNode(BaseNode):
             arr = np.asarray(arr, dtype=float)
             if arr.ndim != 2 or arr.shape[1] < 2:
                 continue
+            # 2026-12-13：曲首／曲尾沒有拍子（librosa 漏掉安靜前奏）時以 Beat This 的拍子補上
+            arr, ext = extend_with_reference_beats(arr, ref_beats)
             labels, rep = relabel_beats(arr[:, 0], arr[:, 1].astype(int), downbeats)
+            # 2026-12-13：Beat This 的小節第一拍有一半以上對不上我方拍子，表示我方格線本身錯
+            # （04_butterfly：半速 85 vs 165 BPM 且落在反拍，只對上 5/165，推出拍號 10）。改用 Beat This 整組拍子。
+            replaced = False
+            n_db = max(1, int(rep.get("external_downbeats") or 0))
+            if (len(ref_beats) > 8 and len(downbeats) > 2
+                    and int(rep.get("matched_downbeats") or 0) < self.min_match_ratio * n_db):
+                before = (int(rep.get("matched_downbeats") or 0), n_db)
+                arr = np.zeros((len(ref_beats), arr.shape[1]))
+                arr[:, 0] = np.asarray(ref_beats, dtype=float)
+                labels, rep = relabel_beats(arr[:, 0], arr[:, 1].astype(int), downbeats)
+                rep["replaced_from_match"] = list(before)
+                replaced = True
+                print(f"[{self.name}] {key}：Beat This 小節第一拍只對上 {before[0]}/{before[1]}，"
+                      f"改用 Beat This 拍子（{len(ref_beats)} 拍）")
+            rep.update(ext)
+            rep["replaced_with_beat_this"] = replaced
             new = arr.copy()
             new[:, 1] = labels
             blackboard.set_val(key, new)
@@ -656,7 +675,8 @@ class BeatThisDownbeatNode(BaseNode):
         blackboard.set_val("downbeat_phase_report", report)
         rep = report.get("refined_beats") or report.get("beats") or {}
         print(f"[{self.name}] 小節第一拍以 Beat This 校正：對上 {rep.get('matched_downbeats')}/"
-              f"{rep.get('external_downbeats')}，拍號 {rep.get('meter')}，改動 {rep.get('changed_labels')} 拍")
+              f"{rep.get('external_downbeats')}，拍號 {rep.get('meter')}，改動 {rep.get('changed_labels')} 拍，"
+              f"補曲首 {rep.get('added_head', 0)} 拍、曲尾 {rep.get('added_tail', 0)} 拍")
         return NodeStatus.SUCCESS
 
 

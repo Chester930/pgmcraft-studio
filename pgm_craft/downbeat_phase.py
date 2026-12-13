@@ -67,8 +67,39 @@ def relabel_beats(
     return out, report
 
 
-def detect_downbeats(audio_path: str) -> np.ndarray:
-    """以 Beat This 偵測小節第一拍（秒）。依檔案內容 SHA-1 存磁碟快取（與分軌快取同一根目錄）。"""
+def extend_with_reference_beats(beats: np.ndarray, ref_beats, margin: float = 0.5):
+    """以參考拍（Beat This）補上我方拍子沒涵蓋的曲首與曲尾，原有拍子一個都不動。
+
+    只補「我方第一拍之前」與「最後一拍之後」，且與我方端點距離超過 `margin`×拍距者；
+    中間的空洞由 BeatFusionArbitratorNode 處理。補上的拍號暫填 0，交由 `relabel_beats` 重算。
+    13_weixiao：librosa 兩軌皆從 8.2 s 起、到 247.7 s 止，Beat This 為 0.4–263.1 s（2026-12-13）。
+
+    回傳 `(新拍子陣列 [N,2], {"added_head", "added_tail"})`。
+    """
+    arr = np.asarray(beats, dtype=float)
+    ref = np.sort(np.asarray(ref_beats, dtype=float).ravel())
+    if arr.ndim != 2 or len(arr) < 2 or ref.size == 0:
+        return arr, {"added_head": 0, "added_tail": 0}
+    t = arr[:, 0]
+    ioi = float(np.median(np.diff(t)))
+    head = ref[ref < t[0] - margin * ioi]
+    tail = ref[ref > t[-1] + margin * ioi]
+    width = arr.shape[1]
+
+    def rows(ts):
+        out = np.zeros((len(ts), width))
+        out[:, 0] = ts
+        return out
+
+    new = np.vstack([rows(head), arr, rows(tail)]) if (head.size or tail.size) else arr
+    return new, {"added_head": int(head.size), "added_tail": int(tail.size)}
+
+
+def detect_beats_and_downbeats(audio_path: str):
+    """以 Beat This 偵測拍子與小節第一拍（秒），回傳 `(beats, downbeats)`。
+
+    依檔案內容 SHA-1 存磁碟快取（與分軌快取同一根目錄）；快取同時存兩者。
+    """
     from pgm_craft.runtime_flags import ensure_heavy_models_allowed
     ensure_heavy_models_allowed("Beat This")
 
@@ -80,11 +111,14 @@ def detect_downbeats(audio_path: str) -> np.ndarray:
                                   "beat_this", f"{_file_sha1(audio_path)}_final0.json")
         if os.path.exists(cache_file):
             with open(cache_file, encoding="utf-8") as f:
-                return np.asarray(json.load(f)["downbeats"], dtype=float)
+                data = json.load(f)
+            return (np.asarray(data.get("beats", []), dtype=float),
+                    np.asarray(data["downbeats"], dtype=float))
 
     from beat_this.inference import File2Beats
     f2b = File2Beats(checkpoint_path="final0", device="cpu", dbn=False)
     beats, downbeats = f2b(audio_path)
+    beats = np.asarray(beats, dtype=float)
     downbeats = np.asarray(downbeats, dtype=float)
     if cache_file:
         try:
@@ -93,4 +127,9 @@ def detect_downbeats(audio_path: str) -> np.ndarray:
                 json.dump({"beats": [float(x) for x in beats], "downbeats": [float(x) for x in downbeats]}, f)
         except OSError:
             pass
-    return downbeats
+    return beats, downbeats
+
+
+def detect_downbeats(audio_path: str) -> np.ndarray:
+    """以 Beat This 偵測小節第一拍（秒）。見 `detect_beats_and_downbeats`。"""
+    return detect_beats_and_downbeats(audio_path)[1]
