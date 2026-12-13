@@ -25,21 +25,13 @@ def _grid_from_edges(edges: Sequence[float], sub: int = 4) -> np.ndarray:
     return np.asarray(pts)
 
 
-def laplacian_segments(y: np.ndarray, sr: int, bar_edges: Sequence[float], k: int = 5,
-                       sub: int = 4, min_bars: int = 2, hop_length: int = 512) -> list[dict]:
-    """回傳段落 `[{"bar_start", "bar_end", "start_time", "end_time", "cluster"}]`（bar 為 0-based）。
-
-    `bar_edges`：n+1 個小節邊界（秒）。`k`：分群數（相像段落的種類數）。
-    """
+def _laplacian_embedding(y: np.ndarray, sr: int, bar_edges: Sequence[float], sub: int = 4,
+                         hop_length: int = 512) -> np.ndarray:
+    """McFee & Ellis (2014) 的 Laplacian 結構嵌入：回傳 [子拍數, 特徵向量數] 的 eigenvectors（已沿時間中值濾波）。"""
     import librosa
     import scipy.ndimage
     import scipy.sparse.csgraph
-    from sklearn.cluster import KMeans
 
-    n_bars = len(bar_edges) - 1
-    if n_bars < 4:
-        return [{"bar_start": 0, "bar_end": max(0, n_bars - 1), "start_time": float(bar_edges[0]),
-                 "end_time": float(bar_edges[-1]), "cluster": 0}]
     grid = _grid_from_edges(bar_edges, sub)
     frames = librosa.time_to_frames(grid, sr=sr, hop_length=hop_length)
 
@@ -66,32 +58,103 @@ def laplacian_segments(y: np.ndarray, sr: int, bar_edges: Sequence[float], k: in
 
     L = scipy.sparse.csgraph.laplacian(A, normed=True)
     _, evecs = np.linalg.eigh(L)
-    evecs = scipy.ndimage.median_filter(evecs, size=(9, 1))
-    cnorm = np.cumsum(evecs ** 2, axis=1) ** 0.5
+    return scipy.ndimage.median_filter(evecs, size=(9, 1))
+
+
+def _bar_labels(evecs: np.ndarray, n_bars: int, k: int, sub: int = 4) -> list[int]:
+    """以前 k 個特徵向量做 KMeans，每小節取眾數群號。"""
+    from sklearn.cluster import KMeans
+
+    n = evecs.shape[0]
     k = max(2, min(k, n - 1))
+    cnorm = np.cumsum(evecs[:, :k] ** 2, axis=1) ** 0.5
     X = evecs[:, :k] / (cnorm[:, k - 1:k] + 1e-9)
     labels = KMeans(n_clusters=k, n_init=10, random_state=0).fit_predict(X)
-
-    # 每小節取眾數標籤，標籤改變處為邊界
-    bar_lab = []
+    bar_lab: list[int] = []
     for b in range(n_bars):
         seg = labels[b * sub:(b + 1) * sub]
         bar_lab.append(int(np.bincount(seg).argmax()) if len(seg) else (bar_lab[-1] if bar_lab else 0))
+    return bar_lab
+
+
+def _starts_from_labels(bar_lab: Sequence[int], n_bars: int, min_bars: int) -> list[int]:
+    """群號改變處為段落起點；短於 min_bars 的段落併入前一段。"""
     starts = [0] + [b for b in range(1, n_bars) if bar_lab[b] != bar_lab[b - 1]]
-    # 合併過短段落到前一段
-    merged = []
+    merged: list[int] = []
     for i, s in enumerate(starts):
         e = starts[i + 1] if i + 1 < len(starts) else n_bars
         if merged and e - s < min_bars:
             continue
         merged.append(s)
+    return merged
+
+
+def _segments_out(starts: Sequence[int], bar_lab: Sequence[int], bar_edges: Sequence[float], n_bars: int) -> list[dict]:
     out = []
-    for i, s in enumerate(merged):
-        e = merged[i + 1] if i + 1 < len(merged) else n_bars
-        cl = _mode(bar_lab[s:e])
-        out.append({"bar_start": s, "bar_end": e - 1, "start_time": float(bar_edges[s]),
-                    "end_time": float(bar_edges[e]), "cluster": cl})
+    for i, s in enumerate(starts):
+        e = starts[i + 1] if i + 1 < len(starts) else n_bars
+        out.append({"bar_start": int(s), "bar_end": int(e - 1), "start_time": float(bar_edges[s]),
+                    "end_time": float(bar_edges[e]), "cluster": _mode(bar_lab[s:e])})
     return out
+
+
+def _single_segment(bar_edges: Sequence[float], n_bars: int) -> list[dict]:
+    return [{"bar_start": 0, "bar_end": max(0, n_bars - 1), "start_time": float(bar_edges[0]),
+             "end_time": float(bar_edges[-1]), "cluster": 0}]
+
+
+def laplacian_segments(y: np.ndarray, sr: int, bar_edges: Sequence[float], k: int = 5,
+                       sub: int = 4, min_bars: int = 2, hop_length: int = 512) -> list[dict]:
+    """回傳段落 `[{"bar_start", "bar_end", "start_time", "end_time", "cluster"}]`（bar 為 0-based）。
+
+    `bar_edges`：n+1 個小節邊界（秒）。`k`：分群數（相像段落的種類數）。
+    """
+    n_bars = len(bar_edges) - 1
+    if n_bars < 4:
+        return _single_segment(bar_edges, n_bars)
+    evecs = _laplacian_embedding(y, sr, bar_edges, sub, hop_length)
+    bar_lab = _bar_labels(evecs, n_bars, k, sub)
+    return _segments_out(_starts_from_labels(bar_lab, n_bars, min_bars), bar_lab, bar_edges, n_bars)
+
+
+def laplacian_segments_vote(y: np.ndarray, sr: int, bar_edges: Sequence[float],
+                            ks: Sequence[int] = (4, 5, 6, 7, 8, 10), need: float = 0.4,
+                            min_bars: int = 4, name_k: int = 6, sub: int = 4,
+                            hop_length: int = 512) -> list[dict]:
+    """多個分群數各切一次，取多數同意的邊界（2026-12-13）。
+
+    固定 k 時，段落種類少的歌會被切太碎、種類多的歌切太少；改為 `ks` 各切一次，每個邊界給該小節 1 票、
+    相鄰小節 1/2 票，平均票數 ≥ `need` 的小節依票數高低選為起點（彼此至少 `min_bars` 小節）。
+    群號（段落命名用）取 `name_k` 的分群結果。
+
+    六首實歌（以樂團譜草稿段落為參照）：±1 小節 F 0.626→0.663、±0 小節 F 0.358→0.410。
+    """
+    n_bars = len(bar_edges) - 1
+    if n_bars < 4:
+        return _single_segment(bar_edges, n_bars)
+    evecs = _laplacian_embedding(y, sr, bar_edges, sub, hop_length)
+    votes = np.zeros(n_bars)
+    labels_by_k = {}
+    for k in ks:
+        bar_lab = _bar_labels(evecs, n_bars, k, sub)
+        labels_by_k[k] = bar_lab
+        for b in _starts_from_labels(bar_lab, n_bars, min_bars):
+            votes[b] += 1.0
+            if b - 1 >= 0:
+                votes[b - 1] += 0.5
+            if b + 1 < n_bars:
+                votes[b + 1] += 0.5
+    votes /= max(1, len(ks))
+    chosen = [0]
+    for b in np.argsort(-votes, kind="stable"):
+        b = int(b)
+        if b == 0 or votes[b] < need:
+            continue
+        if all(abs(b - c) >= min_bars for c in chosen):
+            chosen.append(b)
+    chosen.sort()
+    bar_lab = labels_by_k.get(name_k) or _bar_labels(evecs, n_bars, name_k, sub)
+    return _segments_out(chosen, bar_lab, bar_edges, n_bars)
 
 
 def _mode(values: Sequence[int]) -> int:

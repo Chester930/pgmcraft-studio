@@ -1432,7 +1432,8 @@ class SectionStructureNode(BaseNode):
             y = np.asarray(y, dtype=float)
             if y.ndim > 1:
                 y = y.mean(axis=0) if y.shape[0] <= 2 else y.mean(axis=1)
-        segs = st.name_segments(st.laplacian_segments(np.asarray(y, dtype=float), int(sr), edges, k=6, min_bars=4))
+        # 2026-12-13：改用多分群數投票（六首實歌 ±1 小節 F 0.626→0.663）
+        segs = st.name_segments(st.laplacian_segments_vote(np.asarray(y, dtype=float), int(sr), edges, min_bars=4))
         return [{"measure": int(measure_map[x["bar_start"]].get("measure", x["bar_start"] + 1)),
                  "name": x["label"], "start_time": float(x["start_time"]), "end_time": float(x["end_time"]),
                  "cluster": int(x["cluster"]), "source": "laplacian"} for x in segs]
